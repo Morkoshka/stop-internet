@@ -219,8 +219,14 @@ fn prepare(
 ) -> Result<(Replacement, Replacement), String> {
     create_admin_folder(Path::new(DATA_DIR))
         .map_err(|e| format!("cannot create {DATA_DIR}: {e}"))?;
-    let foreign = restrict_to_admins(Path::new(DATA_DIR))
-        .map_err(|e| format!("cannot set permissions on {DATA_DIR}: {e}"))?;
+    let foreign = take_data_folder()?;
+    if !foreign.is_empty() {
+        println!(
+            "warning: until now {DATA_DIR} or something in it did not belong to \
+             administrators. A program that opened it before this installation can still have \
+             access. To be sure, restart Windows and run this again."
+        );
+    }
     if new_config.is_none() && was_open_to_others(&foreign) {
         println!(
             "warning: until now a program without administrator rights could change \
@@ -248,13 +254,28 @@ fn prepare(
     }
     let mut programs = Replacement::prepare(programs)?;
     let config = new_config.map(|text| (Content::Text(text), DEFAULT_PATH.into()));
-    match Replacement::prepare(config) {
-        Ok(config) => Ok((programs, config)),
+    let mut config = match Replacement::prepare(config) {
+        Ok(config) => config,
         Err(error) => {
             programs.undo();
-            Err(error)
+            return Err(error);
         }
+    };
+    // Whoever had the folder open may have put a link in its place just
+    // before the configuration was written.
+    if let Err(error) = take_data_folder() {
+        config.undo();
+        programs.undo();
+        return Err(error);
     }
+    Ok((programs, config))
+}
+
+/// Gives the data folder to administrators and returns what in it belonged
+/// to somebody else.
+fn take_data_folder() -> Result<Vec<PathBuf>, String> {
+    restrict_to_admins(Path::new(DATA_DIR))
+        .map_err(|e| format!("cannot set permissions on {DATA_DIR}: {e}"))
 }
 
 /// The real system for [`Installation`].
