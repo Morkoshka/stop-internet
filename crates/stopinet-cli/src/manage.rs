@@ -366,6 +366,15 @@ impl Machine for Windows {
         start(self.service()?)
     }
 
+    fn expect_running(&mut self) -> Result<(), String> {
+        match wait_for(self.service()?, |_| true)? {
+            ServiceState::Running => Ok(()),
+            state => Err(format!(
+                "the service ended right after its start (state {state:?}). See {LOG_PATH}"
+            )),
+        }
+    }
+
     fn remove_filters(&mut self) -> Result<(), String> {
         let report = remove_all().map_err(explain)?;
         if report.filters > 0 {

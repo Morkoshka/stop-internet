@@ -594,8 +594,9 @@ install` and `stopinet uninstall`.
   one.
 - **What a failed installation leaves.** A first installation leaves nothing
   except the log. If filters are left that block, the programs stay, because
-  it takes them to remove the filters. For the same reason the new programs
-  stay if those of a registered service were missing.
+  it takes them to remove the filters; likewise if the new service could not
+  be ended. For the same reason the new programs stay if those of a registered
+  service were missing.
 - **An installation that is ended halfway.** If `install` itself is ended,
   the service may stay stopped until Windows restarts or `install` runs
   again. Until then the baseline keeps blocking, but without one, in

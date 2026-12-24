@@ -3,8 +3,8 @@
 //! An update stops a service that protects, so it must not end halfway: with
 //! the service stopped the baseline blocks the network, and in session-only
 //! mode nothing does. If a step fails, everything goes back to what it was:
-//! the programs, the configuration, the service and whether it ran, the
-//! filters and the tray icon.
+//! the programs, the configuration, the service and whether it ran, whether
+//! filters block, and the tray icon.
 //!
 //! All the while Windows does not restart the service after a crash: the
 //! restart would come seconds later, in the middle of the way back or after
@@ -39,6 +39,8 @@ pub(crate) trait Machine {
     /// Starts the service and waits until it runs. If Windows has already
     /// restarted it after a crash, starts it anew.
     fn start(&mut self) -> Result<(), String>;
+    /// Whether the service that was started still runs.
+    fn expect_running(&mut self) -> Result<(), String>;
     /// Removes every filter of stop-internet that outlives the service.
     fn remove_filters(&mut self) -> Result<(), String>;
     /// Leaves or removes the mark of `stopinet panic`: whether a restart
@@ -169,17 +171,22 @@ impl<M: Machine> Installation<'_, M> {
         progress.started = true;
         self.machine.start()?;
         progress.restarts_on = true;
-        self.machine.restart_after_crash(true)
+        self.machine.restart_after_crash(true)?;
+        // Nobody restarts it if it crashed before that.
+        self.machine.expect_running()
     }
 
     /// Takes back a first installation: nothing of it stays.
     fn remove(&mut self, progress: &Progress) -> String {
         let mut problems = Vec::new();
+        let mut is_off = true;
         if progress.registered {
             if progress.restarts_on {
                 problems.extend(self.machine.restart_after_crash(false).err());
             }
-            problems.extend(self.machine.switch_off().err());
+            let switched_off = self.machine.switch_off();
+            is_off = switched_off.is_ok();
+            problems.extend(switched_off.err());
             problems.extend(self.machine.unregister().err());
         }
         problems.extend(self.config.undo());
@@ -192,9 +199,10 @@ impl<M: Machine> Installation<'_, M> {
         } else {
             Ok(())
         };
-        if let Err(error) = filters {
-            // It takes the programs to remove them.
-            problems.push(error);
+        if filters.is_err() || !is_off {
+            // It takes the programs to remove them, now or when the service
+            // has put them back.
+            problems.extend(filters.err());
             let mut programs = std::mem::take(&mut self.programs);
             let title = match programs.swap() {
                 Ok(()) => "The programs stay, so that the filters can be removed",
@@ -218,15 +226,20 @@ impl<M: Machine> Installation<'_, M> {
 
     /// Puts the earlier version back, running if it ran.
     fn put_back(&mut self, service: Registration, progress: &Progress) -> String {
+        // Without its programs the service blocked and nothing was there to
+        // open the network. That must not come back.
+        let all_existed = self.config.all_existed() && self.programs.all_existed();
         if !progress.stopping {
-            let mut problems = self.config.undo();
-            problems.extend(self.programs.undo());
+            let mut problems = self.config.undo_and_complete();
+            problems.extend(self.programs.undo_and_complete());
             if progress.restarts_off {
                 problems.extend(self.machine.restart_after_crash(true).err());
             }
             self.machine.reopen_tray();
-            return if problems.is_empty() {
+            return if problems.is_empty() && all_existed {
                 "Nothing was changed.".into()
+            } else if problems.is_empty() {
+                "Nothing was changed, except that files that were missing are there now.".into()
             } else {
                 incomplete(
                     "The service goes on as before, but not everything is",
@@ -243,9 +256,6 @@ impl<M: Machine> Installation<'_, M> {
         let switched_off = self.machine.switch_off();
         let is_off = switched_off.is_ok();
         problems.extend(switched_off.err());
-        // Without its programs the service blocked and nothing was there to
-        // open the network. That must not come back.
-        let all_existed = self.config.all_existed() && self.programs.all_existed();
         problems.extend(self.config.undo_and_complete());
         problems.extend(self.programs.undo_and_complete());
 
@@ -268,13 +278,14 @@ impl<M: Machine> Installation<'_, M> {
         // A restart that Windows planned before the installation may still
         // come. A service that could not be stopped goes on protecting.
         self.machine.stay_off_after_crash(!start && is_off);
+        // Before the start: if that fails, Windows tries again.
+        problems.extend(self.machine.restart_after_crash(true).err());
         if start {
             problems.extend(self.machine.start().err());
         }
         if !usual_start {
             problems.extend(self.machine.register(service).err());
         }
-        problems.extend(self.machine.restart_after_crash(true).err());
         self.machine.reopen_tray();
 
         if !problems.is_empty() {
@@ -361,8 +372,12 @@ mod tests {
         folder: &'a TestFolder,
         state: State,
         tray_closed: bool,
-        /// Windows is about to restart the service after a crash.
+        /// Windows is about to restart a service that has crashed in the
+        /// middle of the installation.
         restart_planned: bool,
+        /// The earlier version was started, but Windows would not have tried
+        /// again after a crash.
+        started_alone: bool,
         calls: usize,
         faults: Vec<(usize, Fault)>,
     }
@@ -433,11 +448,17 @@ mod tests {
             let version = format!("{}, {}", read(PROGRAM)?, read(CONFIG)?);
             let crashes = self.faults.contains(&(self.calls, Fault::Crashed));
             self.state.baseline |= crashes && !service.session_only;
-            self.restart_planned |= crashes && self.state.restarts;
+            let is_back = version.ends_with("old config");
+            self.restart_planned |= crashes && self.state.restarts && !is_back;
+            self.started_alone |= is_back && !self.state.restarts;
             self.call(|fake| {
                 fake.state.running = Some(version);
                 fake.state.baseline |= !service.session_only;
             })
+        }
+
+        fn expect_running(&mut self) -> Result<(), String> {
+            self.call(|_| {})
         }
 
         fn remove_filters(&mut self) -> Result<(), String> {
@@ -533,17 +554,16 @@ mod tests {
 
     struct Outcome {
         result: Result<(), String>,
-        files_before: Vec<(String, String)>,
         initial: State,
         state: State,
         files: Vec<(String, String)>,
         restart_planned: bool,
+        started_alone: bool,
         calls: usize,
     }
 
     fn install(folder: &TestFolder, case: Case, faults: &[(usize, Fault)]) -> Outcome {
         lay_out(folder, case);
-        let files_before = folder.list();
         let there = case.before.service.is_some() && !case.missing;
         let initial = State {
             service: case.before.service,
@@ -558,6 +578,7 @@ mod tests {
             state: initial.clone(),
             tray_closed: false,
             restart_planned: false,
+            started_alone: false,
             calls: 0,
             faults: faults.to_vec(),
         };
@@ -572,10 +593,10 @@ mod tests {
         .run();
         Outcome {
             result,
-            files_before,
             initial,
             files: folder.list(),
             restart_planned: fake.restart_planned,
+            started_alone: fake.started_alone,
             calls: fake.calls,
             state: fake.state,
         }
@@ -616,7 +637,7 @@ mod tests {
     fn after_any_failed_step_everything_is_as_before() {
         for_each_case("install-one-fault", |folder, case| {
             let calls = install(folder, case, &[]).calls;
-            assert!(calls >= 6, "{calls}");
+            assert!(calls >= 7, "{calls}");
             for call in 0..calls {
                 for fault in [Fault::Refused, Fault::Done, Fault::Crashed] {
                     let outcome = install(folder, case, &[(call, fault)]);
@@ -631,6 +652,7 @@ mod tests {
                     assert_eq!(state.tray, outcome.initial.tray, "{context}");
                     assert_eq!(state.restarts, outcome.initial.restarts, "{context}");
                     assert!(!outcome.restart_planned, "{context}");
+                    assert!(!outcome.started_alone, "{context}");
 
                     let Some(_) = case.before.service else {
                         assert_eq!(state.running, None, "{context}");
@@ -656,9 +678,14 @@ mod tests {
                     };
                     assert_eq!(state.baseline, outcome.initial.baseline, "{context}");
                     if call < STOPPING {
-                        assert!(error.ends_with("\nNothing was changed."), "{error}");
                         assert_eq!(state.running, outcome.initial.running, "{context}");
-                        assert_eq!(outcome.files, outcome.files_before, "{context}");
+                        if case.missing {
+                            assert!(error.contains("\nNothing was changed, except"), "{error}");
+                            assert_eq!(outcome.files, files("new program", "old config"));
+                        } else {
+                            assert!(error.ends_with("\nNothing was changed."), "{error}");
+                            assert_eq!(outcome.files, files("old program", "old config"));
+                        }
                         continue;
                     }
                     // Filters that block without the service are explained.
@@ -701,7 +728,10 @@ mod tests {
                         let faults = [(first, fault), (second, fault)];
                         let outcome = install(folder, case, &faults);
                         let context = format!("{case:?}, {faults:?}");
-                        assert!(!outcome.restart_planned, "{context}");
+                        // After the last step restarts are on. If they cannot
+                        // be switched off again, the error has to do.
+                        let stay_on = first == calls - 1 && second == calls;
+                        assert!(!outcome.restart_planned || stay_on, "{context}");
                         let error = outcome.result.unwrap_err();
                         let State {
                             service,
@@ -715,13 +745,12 @@ mod tests {
                         // Filters that block without a service leave the
                         // program that removes them.
                         let program = outcome.files.iter().any(|(name, _)| name == PROGRAM);
-                        let untouched = case.missing && first < STOPPING;
-                        if baseline && !untouched {
+                        if baseline || running.is_some() {
                             assert!(program, "{context}: {error}");
                         }
                         if case.before.service.is_some() {
                             assert!(service.is_some(), "{context}");
-                            assert!(program || untouched, "{context}");
+                            assert!(program, "{context}");
                             // An update between persistent installations is
                             // never open, whatever fails.
                             if case.before.baseline && !case.session_only {
@@ -776,6 +805,7 @@ mod tests {
             },
             tray_closed: false,
             restart_planned: false,
+            started_alone: false,
             calls: 0,
             faults: Vec::new(),
         };
