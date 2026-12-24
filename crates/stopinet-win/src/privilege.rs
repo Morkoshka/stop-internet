@@ -13,6 +13,10 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 use crate::wide::WideString;
 
+/// Read any file and its permissions, whatever they say.
+pub(crate) const BACKUP: &str = "SeBackupPrivilege";
+/// Change any file, its owner and its permissions, whatever they say.
+pub(crate) const RESTORE: &str = "SeRestorePrivilege";
 /// Open a process of another account.
 pub(crate) const DEBUG: &str = "SeDebugPrivilege";
 
@@ -114,7 +118,9 @@ mod tests {
 
     #[test]
     fn known_names_only() {
-        assert!(lookup(DEBUG).is_some());
+        for name in [BACKUP, RESTORE, DEBUG] {
+            assert!(lookup(name).is_some(), "{name}");
+        }
         assert!(lookup("SeNoSuchPrivilege").is_none());
     }
 }

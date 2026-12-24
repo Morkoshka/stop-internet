@@ -25,7 +25,7 @@ use stopinet_core::config::{Config, DATA_DIR, DEFAULT_PATH, LOG_PATH};
 use stopinet_core::{SERVICE_NAME, SESSION_ONLY_ARG, TunnelState};
 use stopinet_win::persistent::{inventory, remove_all};
 use stopinet_win::scm::end_process;
-use stopinet_win::security::restrict_to_admins;
+use stopinet_win::security::{create_admin_folder, restrict_to_admins};
 use stopinet_win::{Lifetime, RemovalReport, observe_tunnel, panic_mark, tray};
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceConfig, ServiceDependency,
@@ -203,15 +203,31 @@ fn is_on(state: ServiceState, exit_code: &ServiceExitCode, marked: bool) -> bool
     state != ServiceState::Stopped || !(ended_well || marked)
 }
 
+/// Whether somebody else may have written the configuration: the file or its
+/// folder is among those that did not belong to administrators.
+fn was_open_to_others(foreign: &[PathBuf]) -> bool {
+    foreign
+        .iter()
+        .any(|path| path == Path::new(DEFAULT_PATH) || path == Path::new(DATA_DIR))
+}
+
 /// Puts the new files next to the installed ones. The programs come first,
 /// then the configuration if there is a new one.
 fn prepare(
     source_dir: &Path,
     new_config: Option<String>,
 ) -> Result<(Replacement, Replacement), String> {
-    fs::create_dir_all(DATA_DIR).map_err(|e| format!("cannot create {DATA_DIR}: {e}"))?;
-    restrict_to_admins(Path::new(DATA_DIR))
+    create_admin_folder(Path::new(DATA_DIR))
+        .map_err(|e| format!("cannot create {DATA_DIR}: {e}"))?;
+    let foreign = restrict_to_admins(Path::new(DATA_DIR))
         .map_err(|e| format!("cannot set permissions on {DATA_DIR}: {e}"))?;
+    if new_config.is_none() && was_open_to_others(&foreign) {
+        println!(
+            "warning: until now a program without administrator rights could change \
+             {DEFAULT_PATH}. The file is kept: check what is in it, or install your own with \
+             --config <file>."
+        );
+    }
     fs::create_dir_all(INSTALL_DIR).map_err(|e| format!("cannot create {INSTALL_DIR}: {e}"))?;
     let mut programs = Vec::new();
     for exe in [SERVICE_EXE, CLI_EXE, TRAY_EXE] {
@@ -856,6 +872,19 @@ mod tests {
         }
         for state in [ServiceState::Running, ServiceState::StartPending] {
             assert!(is_on(state, &Win32(NO_ERROR), false));
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_others_could_change_is_noticed() {
+        let other = Path::new(DATA_DIR).join("service.log");
+        for (foreign, expected) in [
+            (vec![], false),
+            (vec![other.clone()], false),
+            (vec![other, DEFAULT_PATH.into()], true),
+            (vec![DATA_DIR.into()], true),
+        ] {
+            assert_eq!(was_open_to_others(&foreign), expected, "{foreign:?}");
         }
     }
 

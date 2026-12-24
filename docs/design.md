@@ -523,6 +523,16 @@ Limits:
 - The configuration lives in `%ProgramData%\stop-internet\config.toml`. The
   folder gets its own permissions: full control for SYSTEM and
   Administrators, read for Users, nothing inherited from `ProgramData`.
+- Any program may create folders in `ProgramData`, so this one may have been
+  there before the installation, and the owner of a file can always give
+  itself access again. `install` therefore makes Administrators the owner of
+  the folder and of everything in it. It does this before it stops the
+  service, and ends with an error that names the file if there is a link in
+  the folder, or if a program still holds something open that belonged to
+  another account. If the configuration that is kept could be changed by an
+  ordinary program until then, `install` prints a warning with its path. If
+  the folder is missing when the service starts, the service creates it with
+  the same permissions from the first moment, or goes on without a log.
 - The service log, `%ProgramData%\stop-internet\service.log`, records events
   (start, stop, mode changes, tunnel up and down, errors), never remote
   addresses. Over 1 MiB it starts over and keeps one previous file.

@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use stopinet_win::LocalTime;
+use stopinet_win::security::create_admin_folder;
 
 /// Size after which the log starts over.
 const MAX_SIZE: u64 = 1024 * 1024;
@@ -25,15 +26,18 @@ pub struct Log {
 }
 
 impl Log {
-    /// Opens the log, creating its folder if needed.
+    /// Opens the log, creating its folder if needed. The service reads its
+    /// configuration from there, so only administrators may write to it. If
+    /// such a folder cannot be made, there is no log.
     pub fn open(path: impl Into<PathBuf>) -> Self {
-        Self::with_limit(path.into(), MAX_SIZE)
+        let path = path.into();
+        if let Some(dir) = path.parent() {
+            let _ = create_admin_folder(dir);
+        }
+        Self::with_limit(path, MAX_SIZE)
     }
 
     fn with_limit(path: PathBuf, max_size: u64) -> Self {
-        if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         let file = open_append(&path);
         Self {
             path,
@@ -77,6 +81,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stopinet-log-test-{}", std::process::id()));
         let path = dir.join("service.log");
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
         let mut log = Log::with_limit(path.clone(), 64);
         log.write("first line, long enough to fill the small test log");
@@ -90,5 +95,13 @@ mod tests {
         assert!(!current.contains("first line"), "{current}");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_a_folder_there_is_no_log_but_no_failure_either() {
+        let dir = std::env::temp_dir().join(format!("stopinet-no-log-{}", std::process::id()));
+        let mut log = Log::with_limit(dir.join("service.log"), 64);
+        log.write("nobody reads this");
+        assert!(!dir.exists());
     }
 }
