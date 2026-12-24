@@ -471,10 +471,10 @@ install` and `stopinet uninstall`.
   guide and the example configuration are in the program folder anyway,
   readable without the network.
 - **Without the programs.** `remove-filters.ps1` in the program folder
-  stops the service and removes the filters when the programs do not start,
-  see the [recovery guide](recovery.md). The network is closed at that
-  moment, so the script is installed together with them. Where Smart App
-  Control is on, the script may not work either.
+  disables the service, stops it and removes the filters when the programs
+  do not start, see the [recovery guide](recovery.md). The network is closed
+  at that moment, so the script is installed together with them. Where Smart
+  App Control is on, the script may not work either.
 - **No Visual C++ package.** The C runtime is linked into the programs
   (`.cargo/config.toml`), so that they start on a Windows without
   `vcruntime140.dll`. `tools/build-installer.ps1` reads their import tables
