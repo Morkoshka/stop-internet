@@ -4,7 +4,7 @@
 ; the real work: the programs in Program Files, the service, the WFP filters
 ; and the autostart of the tray icon. Inno Setup adds the wizard in English or
 ; Russian, the entry in Settings > Apps, an optional Start menu folder and an
-; offline copy of the recovery guide.
+; offline copy of the recovery guide and the licenses.
 ;
 ; - Install: the programs are extracted to {tmp}, and {tmp}\stopinet.exe
 ;   install closes the running icons, stops the service, copies the programs,
@@ -17,7 +17,7 @@
 ;   uninstallation stops, so that the programs that remove the filters stay.
 ;
 ; Build with tools/build-installer.ps1, which passes the version and writes the
-; icon of Setup first.
+; icon of Setup and the licenses of the libraries first.
 
 #if Ver < EncodeVer(6, 4, 0)
   #error Inno Setup 6.4 or later is needed (ExecAndCaptureOutput).
@@ -94,6 +94,10 @@ Source: "..\docs\recovery.md"; DestDir: "{app}\docs"
 Source: "..\docs\recovery.ru.md"; DestDir: "{app}\docs"
 Source: "..\config\stopinet.example.toml"; DestDir: "{app}"; DestName: "config.example.toml"
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
+; Written by tools/build-installer.ps1: the libraries in the programs, and the
+; standard library of Rust with a file of its own.
+Source: "..\target\licenses\THIRD-PARTY.txt"; DestDir: "{app}"
+Source: "..\target\licenses\THIRD-PARTY-RUST.html"; DestDir: "{app}"
 
 [Icons]
 Name: "{autoprograms}\stop-internet\stop-internet"; Filename: "{app}\stopinet-tray.exe"; Comment: "{cm:IconComment}"; Tasks: startmenu

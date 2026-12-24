@@ -4,11 +4,13 @@ Builds the installer: target\installer\stop-internet-<version>-setup.exe.
 
 .DESCRIPTION
 Builds the release programs with cargo and checks that they need no
-Visual C++ package, writes the icon of Setup to target\icon\stop-internet.ico,
-then compiles installer\stop-internet.iss with Inno Setup 6.4 or later,
-7 included. The version comes from Cargo.toml.
+Visual C++ package, writes the icon of Setup to target\icon\stop-internet.ico
+and the licenses of the libraries in the programs to target\licenses, then
+compiles installer\stop-internet.iss with Inno Setup 6.4 or later, 7 included.
+The version comes from Cargo.toml.
 
-It writes only into target\ and changes nothing on the system. ISCC.exe is
+It writes only into target\ and changes nothing on the system, except that
+rustup and cargo download what they miss into their own folders. ISCC.exe is
 taken from $env:ISCC, from PATH or from the usual install folders of
 Inno Setup 6 and 7 (winget installs it for the user or for the machine).
 
@@ -27,6 +29,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$utf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Find-Iscc {
     if ($env:ISCC) {
@@ -46,6 +49,21 @@ function Find-Iscc {
         }
     }
     throw 'Inno Setup 6 or 7 not found. Install it (winget install --id JRSoftware.InnoSetup -e) or set $env:ISCC to ISCC.exe.'
+}
+
+# The output of a program, read as UTF-8. PowerShell itself would read it in
+# the code page of the console and spoil a path with letters outside of it.
+function Read-Output([string]$Program, [string]$Arguments) {
+    $start = New-Object System.Diagnostics.ProcessStartInfo($Program, $Arguments)
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.StandardOutputEncoding = $utf8
+    $process = [System.Diagnostics.Process]::Start($start)
+    $output = $process.StandardOutput.ReadToEnd()
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) { throw "$Program $Arguments failed." }
+    $output
 }
 
 # The names of the libraries in the import table of a program (PE format).
@@ -96,6 +114,58 @@ function Assert-StaticRuntime([string]$Path) {
     }
 }
 
+# The libraries that end up in the programs: their normal dependencies, without
+# our own crates and without procedural macros, which run only during the
+# build. The list is from cargo tree, because cargo metadata also names
+# optional libraries that are turned off.
+function Get-BundledPackage($Metadata) {
+    $tree = Read-Output 'cargo' ('tree --locked --target x86_64-pc-windows-msvc -e normal,no-proc-macro ' +
+        '--prefix none --no-dedupe --format {p} -p stopinet-cli -p stopinet-service -p stopinet-tray')
+    foreach ($line in $tree.Trim().Split("`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique) {
+        $name, $version = $line.Split(' ')[0, 1]
+        $package = $Metadata.packages | Where-Object { $_.name -eq $name -and "v$($_.version)" -eq $version }
+        if (-not $package) { throw "cargo tree names a library that cargo metadata does not know: $line" }
+        # Only our own crates have no source.
+        if ($package.source) { $package }
+    }
+}
+
+# Writes THIRD-PARTY.txt: the list of the libraries, then each license text
+# once, with the libraries it belongs to. The standard library of Rust comes
+# with a file of its own, which also covers the libraries inside it.
+function Write-ThirdPartyLicense($Metadata, [string]$Folder) {
+    $rust = Join-Path (Read-Output 'rustc' '--print sysroot').Trim() 'share\doc\rust\COPYRIGHT-library.html'
+    if (-not (Test-Path -LiteralPath $rust)) { throw "No license of the Rust standard library: $rust" }
+    $rustVersion = (Read-Output 'rustc' '--version').Split(' ')[1]
+
+    $list = @()
+    $texts = [ordered]@{}
+    foreach ($package in Get-BundledPackage $Metadata) {
+        $title = "$($package.name) $($package.version)"
+        $list += "- $title, $($package.license), $($package.repository)"
+        $source = Split-Path -Parent $package.manifest_path
+        $files = @(Get-ChildItem -LiteralPath $source -File | Where-Object { $_.Name -match '^(LICEN[CS]E|COPYING)' })
+        if (-not $files) { throw "No license file of $title in $source." }
+        foreach ($file in $files) {
+            $text = [IO.File]::ReadAllText($file.FullName, $utf8).Replace("`r`n", "`n").Trim("`n")
+            if (-not $texts.Contains($text)) { $texts[$text] = @() }
+            $texts[$text] += $title
+        }
+    }
+    if (-not $list) { throw 'No libraries found in cargo tree.' }
+    $list += "- Rust standard library $rustVersion, MIT OR Apache-2.0, https://github.com/rust-lang/rust, see THIRD-PARTY-RUST.html"
+
+    $line = '-' * 78
+    $parts = @("The programs of stop-internet contain these libraries. Their licenses follow.`n`n" + ($list -join "`n"))
+    foreach ($text in $texts.Keys) {
+        $parts += "$line`n$($texts[$text] -join "`n")`n$line`n`n$text"
+    }
+    New-Item -ItemType Directory -Force -Path $Folder | Out-Null
+    $target = Join-Path $Folder 'THIRD-PARTY.txt'
+    [IO.File]::WriteAllText($target, (($parts -join "`n`n") + "`n").Replace("`n", "`r`n"), $utf8)
+    Copy-Item -LiteralPath $rust -Destination (Join-Path $Folder 'THIRD-PARTY-RUST.html') -Force
+}
+
 Push-Location $root
 try {
     if (-not $SkipBuild) {
@@ -106,12 +176,12 @@ try {
         Assert-StaticRuntime (Join-Path $root "target\release\$program")
     }
 
-    $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
+    $metadata = Read-Output 'cargo' 'metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc' | ConvertFrom-Json
     $version = ($metadata.packages | Where-Object { $_.name -eq 'stopinet-cli' }).version
     if (-not $version) { throw 'No version of stopinet-cli in cargo metadata.' }
 
-    # The icon of Setup, where installer\stop-internet.iss expects it.
+    # Where installer\stop-internet.iss expects them.
+    Write-ThirdPartyLicense $metadata (Join-Path $root 'target\licenses')
     New-Item -ItemType Directory -Force -Path 'target\icon' | Out-Null
     cargo run --quiet --release --locked -p stopinet-icon --example ico -- 'target\icon\stop-internet.ico'
     if ($LASTEXITCODE -ne 0) { throw 'Writing the icon failed.' }
