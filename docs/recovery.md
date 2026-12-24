@@ -154,17 +154,44 @@ tunnel in the VPN client itself.
 ## The programs are missing
 
 If `C:\Program Files\stop-internet` was deleted without uninstalling, or an
-antivirus removed a program, the persistent filters stay and keep blocking,
-and nothing on the computer removes them.
+antivirus removed a program, the persistent filters stay and keep blocking.
+A PowerShell script takes them out without the programs.
 
-1. Run the installer again, `stop-internet-<version>-setup.exe`; it needs
-   no network. It puts the programs back and starts the service. Then use
-   any step above, or uninstall.
-2. No installer at hand: download it on another device from the
+1. If the folder is still there, run the script from it, in PowerShell
+   started as administrator:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\stop-internet\remove-filters.ps1"
+   ```
+
+   It disables the service, stops it, removes every filter of
+   stop-internet, the persistent and boot-time ones included, and says what
+   is left. With `-List` at the end it only shows what is there and changes
+   nothing.
+
+   Protection then stays off, also after a restart of Windows. To turn it
+   on again, run the installer (step 2) or, if the programs are in place:
+
+   ```powershell
+   Set-Service stopinet -StartupType Automatic
+   Start-Service stopinet
+   ```
+
+   After `stopinet install` from a build of your own the script is not in
+   that folder: it is `tools\remove-filters.ps1` in the repository. If
+   Windows restricts scripts, as Smart App Control can do, the script says
+   so and changes nothing: go on with step 2.
+2. The folder is gone, or the script did not help: run the installer again,
+   `stop-internet-<version>-setup.exe`; it needs no network. It puts the
+   programs back and starts the service. Then use any step above, or
+   uninstall.
+3. No installer at hand: download it on another device from the
    [releases](https://github.com/Morkoshka/stop-internet/releases) and
    bring it over on a USB stick, or from a phone over a USB cable.
 
-Keep the installer of the installed version, for example in Downloads.
+Keep the installer of the installed version, for example in Downloads. A
+copy of `remove-filters.ps1` next to it works as well: the script needs
+nothing else from the folder.
 
 ## Check that nothing is left
 
