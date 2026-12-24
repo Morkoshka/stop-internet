@@ -8,7 +8,7 @@ use stopinet_core::policy::SYSTEM_SERVICES_APP;
 use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND};
 
 use crate::plan::{FilterSpec, Plan};
-use crate::wfp::{AppId, AppIds, Engine, Lifetime, WfpError, unless_gone};
+use crate::wfp::{AppId, Engine, Lifetime, Session, WfpError, unless_gone};
 
 /// Result of applying a plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,36 +27,41 @@ pub struct ApplyReport {
 /// Every filter disappears when the firewall is dropped or the process
 /// exits, so a mistake cannot leave the machine offline.
 #[derive(Debug)]
-pub struct Firewall {
-    engine: Engine,
+pub struct Firewall<S = Engine> {
+    session: S,
     active: Vec<u64>,
 }
 
 impl Firewall {
-    /// Opens a dynamic session and registers the provider and the sublayer
-    /// in it, so that nothing of stop-internet outlives the process. Used by
-    /// trials and by the service in session-only mode.
+    /// Opens a dynamic session and makes it [`standalone`](Self::standalone).
+    pub fn open_dynamic() -> Result<Self, WfpError> {
+        Self::standalone(Engine::open_dynamic()?)
+    }
+}
+
+impl<S: Session> Firewall<S> {
+    /// Registers the provider and the sublayer in the dynamic session
+    /// itself, so that nothing of stop-internet outlives the process. Used
+    /// by trials and by the service in session-only mode.
     ///
     /// Fails with `FWP_E_ALREADY_EXISTS` when the provider is already
     /// registered: by a running trial, or persistently by the service.
-    pub fn open_dynamic() -> Result<Self, WfpError> {
-        let engine = Engine::open_dynamic()?;
-        engine.transaction(|e| {
-            e.add_provider(false)?;
-            e.add_sublayer(false)
+    pub fn standalone(session: S) -> Result<Self, WfpError> {
+        session.transaction(|s| {
+            s.add_provider(false)?;
+            s.add_sublayer(false)
         })?;
         Ok(Self {
-            engine,
+            session,
             active: Vec::new(),
         })
     }
 
-    /// Opens a dynamic session for the session rules on top of the
+    /// Takes the dynamic session for the session rules on top of the
     /// persistent baseline. The persistent provider and sublayer must exist,
     /// see [`install_baseline`](crate::persistent::install_baseline).
-    pub fn attach() -> Result<Self, WfpError> {
-        let engine = Engine::open_dynamic()?;
-        match engine.sublayer()? {
+    pub fn attach(session: S) -> Result<Self, WfpError> {
+        match session.sublayer()? {
             Some(Lifetime::Persistent) => {}
             None => {
                 return Err(WfpError {
@@ -73,7 +78,7 @@ impl Firewall {
             }
         }
         Ok(Self {
-            engine,
+            session,
             active: Vec::new(),
         })
     }
@@ -86,15 +91,15 @@ impl Firewall {
             apps,
             skipped,
             mut warnings,
-        } = resolve_apps(&plan.filters);
+        } = resolve_with(&plan.filters, |path| self.session.app(path));
         warnings.extend(plan.skipped.iter().map(|s| s.reason.clone()));
 
         let previous = &self.active;
-        let added = self.engine.transaction(|engine| {
+        let added = self.session.transaction(|session| {
             for &id in previous {
-                unless_gone(engine.delete_filter(id))?;
+                unless_gone(session.delete_filter(id))?;
             }
-            add_filters(engine, &plan.filters, &apps, Lifetime::Dynamic)
+            add_filters(session, &plan.filters, &apps, Lifetime::Dynamic)
         })?;
 
         self.active = added;
@@ -186,10 +191,10 @@ fn lost_rules(filters: &[FilterSpec], path: &Path) -> String {
 }
 
 /// Adds the filters whose executables are resolved and returns their ids.
-pub(crate) fn add_filters(
-    engine: &Engine,
+pub(crate) fn add_filters<S: Session>(
+    session: &S,
     filters: &[FilterSpec],
-    apps: &AppIds,
+    apps: &HashMap<PathBuf, S::App>,
     lifetime: Lifetime,
 ) -> Result<Vec<u64>, WfpError> {
     let mut added = Vec::with_capacity(filters.len());
@@ -197,7 +202,7 @@ pub(crate) fn add_filters(
         if spec.app_path().is_some_and(|path| !apps.contains_key(path)) {
             continue;
         }
-        added.push(engine.add_filter(spec, apps, lifetime)?);
+        added.push(session.add_filter(spec, apps, lifetime)?);
     }
     Ok(added)
 }

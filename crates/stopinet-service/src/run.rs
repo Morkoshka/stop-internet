@@ -91,8 +91,7 @@ pub fn run(
             "session-only mode: nothing persistent, all filters go away when the service stops",
         );
     }
-    let system = Windows::new(options.session_only);
-    let mut keeper = Keeper::new(&config, options.session_only, system);
+    let mut keeper = Keeper::new(&config, options.session_only, Windows);
     keeper.install_baseline(log)?;
 
     let network_sender = sender.clone();
@@ -142,7 +141,7 @@ pub fn run(
 }
 
 /// The mode chosen by the user and the filters that follow it.
-struct Service<'a, S> {
+struct Service<'a, S: System> {
     config: &'a Config,
     selection: Selection,
     keeper: Keeper<'a, S>,
@@ -357,8 +356,7 @@ mod tests {
 
     /// Mode of the rules in place, as far as the tests need it.
     fn permits_everything(service: &mut Service<'_, Fake>) -> bool {
-        let rules = service.keeper.system().sessions.last().unwrap();
-        rules.filters.iter().any(|f| f.conditions.is_empty())
+        service.keeper.system().state().there.permit_everything()
     }
 
     #[test]
@@ -428,15 +426,15 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("no-rules");
         let mut service = service(&config, &mut log);
-        service.keeper.system().failures = [31; 9].into();
+        service.keeper.system().state().failures = [31; 9].into();
         let (proxy, answer) = ask(Request::Choose(Choice::Proxy));
         assert!(service.round(vec![proxy], up(), &mut log.log).is_err());
         assert!(answer.recv().is_err());
 
         let (normal, _) = ask(NORMAL);
-        service.keeper.system().failures.clear();
+        service.keeper.system().state().failures.clear();
         service.round(vec![normal], up(), &mut log.log).unwrap();
-        service.keeper.system().failures = [31; 9].into();
+        service.keeper.system().state().failures = [31; 9].into();
         let (ready, done) = mpsc::channel();
         let sleep = vec![Event::Sleep(ready)];
         assert!(service.round(sleep, up(), &mut log.log).is_err());

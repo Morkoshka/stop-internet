@@ -16,6 +16,7 @@ use stopinet_core::config::Config;
 use stopinet_core::policy::{Mode, Policy, Scope, TunnelState};
 use stopinet_win::firewall::{app_exists, file_name};
 use stopinet_win::persistent;
+use stopinet_win::wfp::{Engine, Session};
 use stopinet_win::{
     ApplyReport, BaselineReport, Environment, Firewall, Inventory, Observation, Plan, WfpError,
 };
@@ -38,12 +39,13 @@ const MAX_FAILED_CHECKS: u32 = 3;
 
 /// What the keeper needs from Windows.
 pub trait System {
+    /// A dynamic session with the Base Filtering Engine. Dropping it closes
+    /// it, and its filters go away.
+    type Session: Session;
     /// Installs the persistent rules of the plan, replacing earlier ones.
     fn install_baseline(&mut self, plan: &Plan) -> Result<BaselineReport, WfpError>;
-    /// Replaces the filters of the dynamic session with those of the plan.
-    /// After an error none of them is left, unless the session also holds the
-    /// baseline: then the earlier ones stay.
-    fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError>;
+    /// Opens a dynamic session.
+    fn open_session(&mut self) -> Result<Self::Session, WfpError>;
     /// Counts the filters of stop-internet that are in place.
     fn inventory(&mut self) -> Result<Inventory, WfpError>;
     /// Whether a skipped program can get its filters now.
@@ -56,37 +58,17 @@ pub trait System {
 
 /// The real [`System`].
 #[derive(Debug)]
-pub struct Windows {
-    session_only: bool,
-    /// Opened with the first rules: a session on top of the baseline needs
-    /// the baseline to be there.
-    firewall: Option<Firewall>,
-}
-
-impl Windows {
-    /// Opens nothing yet.
-    pub fn new(session_only: bool) -> Self {
-        Self {
-            session_only,
-            firewall: None,
-        }
-    }
-}
+pub struct Windows;
 
 impl System for Windows {
+    type Session = Engine;
+
     fn install_baseline(&mut self, plan: &Plan) -> Result<BaselineReport, WfpError> {
         persistent::install_baseline(plan)
     }
 
-    fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError> {
-        let open = if self.session_only {
-            Firewall::open_dynamic
-        } else {
-            Firewall::attach
-        };
-        in_session(&mut self.firewall, !self.session_only, open, |firewall| {
-            firewall.apply(plan)
-        })
+    fn open_session(&mut self) -> Result<Engine, WfpError> {
+        Engine::open_dynamic()
     }
 
     /// Through a session of its own, so that it also tells when the dynamic
@@ -186,10 +168,13 @@ impl fmt::Display for Lost {
 
 /// Keeps the filters in line with the mode and the tunnel.
 #[derive(Debug)]
-pub struct Keeper<'a, S> {
+pub struct Keeper<'a, S: System> {
     config: &'a Config,
     session_only: bool,
     system: S,
+    /// Opened with the first rules: a session on top of the baseline needs
+    /// the baseline to be there.
+    firewall: Option<Firewall<S::Session>>,
     /// The tunnel as last seen.
     seen: Observation,
     /// What the rules in place were made for.
@@ -211,6 +196,7 @@ impl<'a, S: System> Keeper<'a, S> {
             config,
             session_only,
             system,
+            firewall: None,
             seen: NOT_SEEN,
             applied: None,
             baseline: BaselineReport::default(),
@@ -322,7 +308,17 @@ impl<'a, S: System> Keeper<'a, S> {
                 {
                     installed = Some(system.install_baseline(baseline)?);
                 }
-                system.apply(&plan)
+                let open = || {
+                    let session = system.open_session()?;
+                    if baseline.is_some() {
+                        Firewall::attach(session)
+                    } else {
+                        Firewall::standalone(session)
+                    }
+                };
+                in_session(&mut self.firewall, baseline.is_some(), open, |firewall| {
+                    firewall.apply(&plan)
+                })
             },
             |error| {
                 log.write(format_args!(
@@ -455,21 +451,23 @@ mod tests {
     use std::collections::VecDeque;
 
     use stopinet_core::policy::SYSTEM_SERVICES_APP;
+    use stopinet_win::Lifetime;
 
     use super::*;
-    use crate::fake::{DAEMON, Fake, GAME, TestLog, config, up};
-
-    const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
-    const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
+    use crate::fake::{
+        BadCommit, DAEMON, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, Fake, GAME, Objects,
+        TestLog, config, up,
+    };
 
     #[test]
     fn rules_are_rebuilt_only_when_something_changed() {
         let config = config();
         let mut log = TestLog::new("rebuild");
         let mut keeper = Keeper::new(&config, false, Fake::default());
+        keeper.install_baseline(&mut log.log).unwrap();
         keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
         keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
-        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.system.state().sessions.len(), 1);
         assert_eq!(keeper.tunnel(), TunnelState::Down);
 
         keeper.see(up(), &mut log.log);
@@ -477,18 +475,18 @@ mod tests {
         keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
         keeper.see(up(), &mut log.log);
         keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
-        assert_eq!(keeper.system.sessions.len(), 2);
+        assert_eq!(keeper.system.state().sessions.len(), 2);
 
         // The mode alone, with the same look at the tunnel.
         keeper.apply(Mode::Normal, &mut log.log).unwrap();
-        assert_eq!(keeper.system.sessions.len(), 3);
+        assert_eq!(keeper.system.state().sessions.len(), 3);
 
         // Happ gives the adapter its address a moment after bringing it up.
         let mut moved = up();
         moved.addresses = vec![IpAddr::from([10, 6, 7, 2])];
         keeper.see(moved, &mut log.log);
         keeper.apply(Mode::Normal, &mut log.log).unwrap();
-        assert_eq!(keeper.system.sessions.len(), 4);
+        assert_eq!(keeper.system.state().sessions.len(), 4);
     }
 
     #[test]
@@ -500,12 +498,55 @@ mod tests {
             keeper.install_baseline(&mut log.log).unwrap();
             keeper.see(up(), &mut log.log);
             keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
-            assert_eq!(keeper.system.baselines, usize::from(!session_only));
-            let has_baseline = keeper.system.sessions[0]
-                .filters
+            assert_eq!(keeper.system.state().baselines, usize::from(!session_only));
+            let has_baseline = keeper.system.state().sessions[0]
                 .iter()
                 .any(|f| f.scope == Scope::Persistent);
             assert_eq!(has_baseline, session_only);
+        }
+    }
+
+    #[test]
+    fn only_a_session_only_service_registers_everything_in_its_session() {
+        let config = config();
+        let mut log = TestLog::new("registered");
+        for session_only in [false, true] {
+            let keeper = started(&config, session_only, &mut log);
+            let there = keeper.system.state().there.inventory();
+            let lifetime = Some(if session_only {
+                Lifetime::Dynamic
+            } else {
+                Lifetime::Persistent
+            });
+            assert_eq!((there.provider, there.sublayer), (lifetime, lifetime));
+            assert_eq!(there.persistent == 0, session_only);
+        }
+    }
+
+    #[test]
+    fn a_trial_and_the_service_exclude_each_other() {
+        let config = config();
+        let mut log = TestLog::new("trial");
+        let policy = Policy::build(&config, Mode::TunnelOnly, TunnelState::Down);
+        let rules = Plan::build(&policy, &Environment::default());
+        for session_only in [false, true] {
+            let mut keeper = Keeper::new(&config, session_only, Fake::default());
+            let mut start = |keeper: &mut Keeper<'_, Fake>| {
+                keeper.install_baseline(&mut log.log)?;
+                keeper.apply(Mode::TunnelOnly, &mut log.log)
+            };
+            let mut trial = Firewall::standalone(keeper.system.open_session().unwrap()).unwrap();
+            let filters = trial.apply(&rules).unwrap().filters;
+            let error = start(&mut keeper).unwrap_err();
+            assert!(error.contains("A trial may be running"), "{error}");
+            // The rules of the trial are as they were.
+            assert_eq!(keeper.system.state().there.dynamic.len(), filters);
+
+            drop(trial);
+            assert!(keeper.system.state().there.dynamic.is_empty());
+            start(&mut keeper).unwrap();
+            let late = Firewall::standalone(keeper.system.open_session().unwrap());
+            assert!(late.is_err_and(|error| error.is_already_exists()));
         }
     }
 
@@ -514,14 +555,14 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("one-error");
         let mut keeper = Keeper::new(&config, false, Fake::default());
-        keeper.system.failures = VecDeque::from([31]);
+        keeper.system.state().failures = VecDeque::from([31]);
         keeper.install_baseline(&mut log.log).unwrap();
-        assert_eq!(keeper.system.baselines, 1);
-        keeper.system.failures = VecDeque::from([31, 31]);
+        assert_eq!(keeper.system.state().baselines, 1);
+        keeper.system.state().failures = VecDeque::from([31, 31]);
         keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
-        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.system.state().sessions.len(), 1);
         assert_eq!(
-            keeper.system.pauses,
+            keeper.system.state().pauses,
             [RETRY_PAUSES[0], RETRY_PAUSES[0], RETRY_PAUSES[1]]
         );
         let text = log.text();
@@ -534,15 +575,16 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("lasting-error");
         let mut keeper = Keeper::new(&config, false, Fake::default());
+        keeper.install_baseline(&mut log.log).unwrap();
         keeper.apply(Mode::Normal, &mut log.log).unwrap();
-        keeper.system.failures = VecDeque::from([31; 9]);
+        keeper.system.state().failures = VecDeque::from([31; 9]);
         let error = keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap_err();
         assert!(error.starts_with("cannot apply the rules: "), "{error}");
         // Three attempts, and the old rules do not count as in place.
-        assert_eq!(keeper.system.failures.len(), 6);
+        assert_eq!(keeper.system.state().failures.len(), 6);
         assert_eq!(keeper.applied, None);
         assert!(keeper.install_baseline(&mut log.log).is_err());
-        assert_eq!(keeper.system.failures.len(), 3);
+        assert_eq!(keeper.system.state().failures.len(), 3);
     }
 
     #[test]
@@ -590,20 +632,55 @@ mod tests {
     }
 
     #[test]
+    fn between_the_attempts_the_baseline_or_the_earlier_rules_block() {
+        let config = config();
+        let mut log = TestLog::new("between");
+        for session_only in [false, true] {
+            let mut keeper = started(&config, session_only, &mut log);
+            let mut expected = keeper.system.state().there.inventory();
+            if !session_only {
+                expected.dynamic = 0;
+            }
+            keeper.system.state().failures = VecDeque::from([31, 31]);
+            keeper.apply(Mode::Normal, &mut log.log).unwrap();
+            let state = keeper.system.state();
+            assert_eq!(state.there_in_pauses, [expected.clone(), expected]);
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_change_that_reported_an_error() {
+        let config = config();
+        let mut log = TestLog::new("reported-error");
+        for bad in [BadCommit::Made, BadCommit::Dropped] {
+            let mut keeper = started(&config, false, &mut log);
+            let protected = keeper.system.state().there.inventory();
+            keeper.system.state().bad_commits = VecDeque::from([bad]);
+            keeper.apply(Mode::Normal, &mut log.log).unwrap();
+            assert!(keeper.system.state().there.permit_everything());
+
+            keeper.system.state().bad_commits = VecDeque::from([bad]);
+            keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
+            let state = keeper.system.state();
+            assert!(state.bad_commits.is_empty());
+            assert!(!state.there.permit_everything(), "{bad:?}");
+            assert_eq!(state.there.inventory(), protected, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn slow_errors_are_not_repeated() {
-        let mut fake = Fake {
-            failures: VecDeque::from([31; 9]),
-            delay: RETRY_LIMIT,
-            ..Fake::default()
-        };
+        let mut fake = Fake::default();
+        fake.state().failures = VecDeque::from([31; 9]);
+        fake.state().delay = RETRY_LIMIT;
         let result = retry(
             &mut fake,
-            |fake, _| fake.call(),
+            |fake, _| fake.state().call(),
             |_| panic!("no second attempt"),
         );
         assert!(result.is_err());
-        assert_eq!(fake.failures.len(), 8);
-        assert!(fake.pauses.is_empty());
+        assert_eq!(fake.state().failures.len(), 8);
+        assert!(fake.state().pauses.is_empty());
     }
 
     /// A keeper after the start of the service, with the tunnel up.
@@ -618,10 +695,8 @@ mod tests {
         session_only: bool,
         log: &mut TestLog,
     ) -> Keeper<'a, Fake> {
-        let fake = Fake {
-            absent: absent.iter().map(PathBuf::from).collect(),
-            ..Fake::default()
-        };
+        let fake = Fake::default();
+        fake.state().absent = absent.iter().map(PathBuf::from).collect();
         let mut keeper = Keeper::new(config, session_only, fake);
         keeper.install_baseline(&mut log.log).unwrap();
         keeper.see(up(), &mut log.log);
@@ -631,7 +706,7 @@ mod tests {
 
     /// A minute later.
     fn check(keeper: &mut Keeper<'_, Fake>, log: &mut TestLog) -> Result<(), String> {
-        keeper.system.now += CHECK_INTERVAL;
+        keeper.system.state().now += CHECK_INTERVAL;
         keeper.check(Mode::TunnelOnly, &mut log.log)
     }
 
@@ -683,13 +758,13 @@ mod tests {
         let mut keeper = started(&config, false, &mut log);
         let before = log.text();
         for _ in 0..90 {
-            keeper.system.now += Duration::from_secs(2);
+            keeper.system.state().now += Duration::from_secs(2);
             keeper.check(Mode::TunnelOnly, &mut log.log).unwrap();
         }
-        assert_eq!(keeper.system.checks, 3);
+        assert_eq!(keeper.system.state().checks, 3);
         // All there: nothing is touched and nothing is written.
-        assert_eq!(keeper.system.baselines, 1);
-        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.system.state().baselines, 1);
+        assert_eq!(keeper.system.state().sessions.len(), 1);
         assert_eq!(log.text(), before);
     }
 
@@ -698,13 +773,13 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("lost-baseline");
         let mut keeper = started(&config, false, &mut log);
-        keeper.system.there.persistent -= 1;
+        keeper.system.state().there.persistent -= 1;
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.baselines, 2);
+        assert_eq!(keeper.system.state().baselines, 2);
         // The session is complete and stays.
-        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.system.state().sessions.len(), 1);
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.baselines, 2);
+        assert_eq!(keeper.system.state().baselines, 2);
         let text = log.text();
         let missing = "filters are missing: 1 persistent, 0 boot-time, 0 session";
         assert_eq!(text.matches(missing).count(), 1, "{text}");
@@ -716,18 +791,18 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("lost-all");
         let mut keeper = started(&config, false, &mut log);
-        let complete = keeper.system.there.clone();
-        keeper.system.there = Inventory::default();
+        let complete = keeper.system.state().there.inventory();
+        keeper.system.state().there = Objects::default();
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.there, complete);
+        assert_eq!(keeper.system.state().there.inventory(), complete);
 
         // Without a baseline of its own the session has all rules.
         let mut keeper = started(&config, true, &mut log);
-        let complete = keeper.system.there.clone();
-        keeper.system.there = Inventory::default();
+        let complete = keeper.system.state().there.inventory();
+        keeper.system.state().there.dynamic.clear();
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.there, complete);
-        assert_eq!(keeper.system.baselines, 0);
+        assert_eq!(keeper.system.state().there.inventory(), complete);
+        assert_eq!(keeper.system.state().baselines, 0);
     }
 
     #[test]
@@ -736,12 +811,12 @@ mod tests {
         let mut log = TestLog::new("boot-time");
         let mut keeper = started(&config, false, &mut log);
         // Gone, and they cannot be installed again: one attempt is enough.
-        keeper.system.there.boot_time = 0;
-        keeper.system.no_boot_time = true;
+        keeper.system.state().there.boot_time = 0;
+        keeper.system.state().no_boot_time = true;
         for _ in 0..3 {
             check(&mut keeper, &mut log).unwrap();
         }
-        assert_eq!(keeper.system.baselines, 2);
+        assert_eq!(keeper.system.state().baselines, 2);
     }
 
     #[test]
@@ -749,8 +824,8 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("no-return");
         let mut keeper = started(&config, false, &mut log);
-        keeper.system.there = Inventory::default();
-        keeper.system.failures = VecDeque::from([31; 9]);
+        keeper.system.state().there = Objects::default();
+        keeper.system.state().failures = VecDeque::from([31; 9]);
         let error = check(&mut keeper, &mut log).unwrap_err();
         assert!(
             error.starts_with("cannot install the baseline: "),
@@ -764,25 +839,25 @@ mod tests {
         let mut log = TestLog::new("no-sublayer");
         for code in [FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND] {
             let mut keeper = started(&config, false, &mut log);
-            keeper.system.there = Inventory::default();
-            keeper.system.failures = VecDeque::from([code]);
+            keeper.system.state().there = Objects::default();
+            keeper.system.state().failures = VecDeque::from([code]);
             keeper.apply(Mode::Proxy, &mut log.log).unwrap();
-            assert_eq!(keeper.system.baselines, 2);
-            assert!(keeper.system.there.persistent > 0);
+            assert_eq!(keeper.system.state().baselines, 2);
+            assert!(keeper.system.state().there.persistent > 0);
             check(&mut keeper, &mut log).unwrap();
-            assert_eq!(keeper.system.baselines, 2);
+            assert_eq!(keeper.system.state().baselines, 2);
         }
 
         // Other errors do not touch it.
         let mut keeper = started(&config, false, &mut log);
-        keeper.system.failures = VecDeque::from([31]);
+        keeper.system.state().failures = VecDeque::from([31]);
         keeper.apply(Mode::Proxy, &mut log.log).unwrap();
-        assert_eq!(keeper.system.baselines, 1);
+        assert_eq!(keeper.system.state().baselines, 1);
         // Nor is there one to install in session-only mode.
         let mut keeper = started(&config, true, &mut log);
-        keeper.system.failures = VecDeque::from([FWP_E_SUBLAYER_NOT_FOUND; 3]);
+        keeper.system.state().failures = VecDeque::from([FWP_E_SUBLAYER_NOT_FOUND; 3]);
         assert!(keeper.apply(Mode::Proxy, &mut log.log).is_err());
-        assert_eq!(keeper.system.baselines, 0);
+        assert_eq!(keeper.system.state().baselines, 0);
     }
 
     #[test]
@@ -795,26 +870,26 @@ mod tests {
         let mut keeper = started_without(&[GAME, DAEMON], &config, false, &mut log);
         assert_eq!(keeper.skipped_apps(), 2);
         let before = log.text();
-        assert!(keeper.system.there.persistent < all.persistent);
+        assert!(keeper.system.state().there.persistent < all.persistent);
         for _ in 0..3 {
             check(&mut keeper, &mut log).unwrap();
         }
         // Still missing: no change and not a word every minute.
-        assert_eq!(keeper.system.baselines, 1);
-        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.system.state().baselines, 1);
+        assert_eq!(keeper.system.state().sessions.len(), 1);
         assert_eq!(log.text(), before);
 
-        keeper.system.absent.remove(Path::new(GAME));
+        keeper.system.state().absent.remove(Path::new(GAME));
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.baselines, 2);
-        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.system.state().baselines, 2);
+        assert_eq!(keeper.system.state().sessions.len(), 1);
         assert_eq!(keeper.skipped_apps(), 1);
-        assert_eq!(keeper.system.there.persistent, all.persistent);
-        assert_eq!(keeper.system.there.boot_time, all.boot_time);
+        assert_eq!(keeper.system.state().there.persistent, all.persistent);
+        assert_eq!(keeper.system.state().there.boot_time, all.boot_time);
         assert!(log.text().contains("app game.exe found"));
         assert!(!log.text().contains(r"C:\games"));
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.baselines, 2);
+        assert_eq!(keeper.system.state().baselines, 2);
     }
 
     #[test]
@@ -822,14 +897,14 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("cannot-grow");
         let mut keeper = started_without(&[GAME], &config, false, &mut log);
-        keeper.system.absent.clear();
-        keeper.system.failures = VecDeque::from([31; 3]);
+        keeper.system.state().absent.clear();
+        keeper.system.state().failures = VecDeque::from([31; 3]);
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.baselines, 1);
+        assert_eq!(keeper.system.state().baselines, 1);
         assert_eq!(keeper.skipped_apps(), 1);
         assert!(log.text().contains("trying again in a minute"));
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.baselines, 2);
+        assert_eq!(keeper.system.state().baselines, 2);
         assert_eq!(keeper.skipped_apps(), 0);
     }
 
@@ -838,14 +913,14 @@ mod tests {
         let config = config();
         let mut log = TestLog::new("client-app");
         let mut keeper = started_without(&[DAEMON], &config, false, &mut log);
-        let before = keeper.system.there.dynamic;
-        keeper.system.absent.clear();
+        let before = keeper.system.state().there.dynamic.len();
+        keeper.system.state().absent.clear();
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.sessions.len(), 2);
-        assert_eq!(keeper.system.there.dynamic, before + 4);
-        assert_eq!(keeper.system.baselines, 1);
+        assert_eq!(keeper.system.state().sessions.len(), 2);
+        assert_eq!(keeper.system.state().there.dynamic.len(), before + 4);
+        assert_eq!(keeper.system.state().baselines, 1);
         check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.sessions.len(), 2);
+        assert_eq!(keeper.system.state().sessions.len(), 2);
     }
 
     #[test]
@@ -868,17 +943,17 @@ mod tests {
         let mut log = TestLog::new("failed-checks");
         let mut keeper = started(&config, false, &mut log);
         for _ in 0..3 {
-            keeper.system.failing_checks = 2;
+            keeper.system.state().failing_checks = 2;
             for _ in 0..3 {
                 check(&mut keeper, &mut log).unwrap();
             }
         }
-        keeper.system.failing_checks = 3;
+        keeper.system.state().failing_checks = 3;
         check(&mut keeper, &mut log).unwrap();
         check(&mut keeper, &mut log).unwrap();
         let error = check(&mut keeper, &mut log).unwrap_err();
         assert!(error.starts_with("cannot check the filters: "), "{error}");
-        assert_eq!(keeper.system.baselines, 1);
+        assert_eq!(keeper.system.state().baselines, 1);
     }
 
     #[test]

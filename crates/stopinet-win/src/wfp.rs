@@ -216,6 +216,69 @@ impl AppId {
 /// Application ids by executable path.
 pub type AppIds = HashMap<PathBuf, AppId>;
 
+/// A session with the Base Filtering Engine: what the
+/// [`Firewall`](crate::Firewall) needs from it. [`Engine`] is the real one,
+/// the tests of the service put a stand-in there.
+pub trait Session {
+    /// What a filter needs to know about an executable.
+    type App;
+
+    /// Starts a transaction. A session can have only one at a time.
+    fn begin(&self) -> Result<(), WfpError>;
+
+    /// Ends the transaction and makes its changes.
+    fn commit(&self) -> Result<(), WfpError>;
+
+    /// Ends the transaction without its changes.
+    fn abort(&self);
+
+    /// Runs `body` in a WFP transaction: either all of its changes apply or
+    /// none of them do.
+    fn transaction<T>(
+        &self,
+        body: impl FnOnce(&Self) -> Result<T, WfpError>,
+    ) -> Result<T, WfpError> {
+        self.begin()?;
+        match body(self) {
+            Ok(value) => {
+                self.commit()?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.abort();
+                Err(error)
+            }
+        }
+    }
+
+    /// Looks up an executable. Fails if the file does not exist.
+    fn app(&self, path: &Path) -> Result<Self::App, WfpError>;
+
+    /// Registers the stop-internet provider.
+    fn add_provider(&self, persistent: bool) -> Result<(), WfpError>;
+
+    /// Adds the stop-internet sublayer with the highest weight.
+    fn add_sublayer(&self, persistent: bool) -> Result<(), WfpError>;
+
+    /// Lifetime of the stop-internet sublayer, `None` if it does not exist.
+    fn sublayer(&self) -> Result<Option<Lifetime>, WfpError>;
+
+    /// Adds one filter and returns its id. The executables of the filter
+    /// must be present in `apps`.
+    ///
+    /// Persistent and boot-time filters need a static session and the
+    /// persistent provider and sublayer.
+    fn add_filter(
+        &self,
+        spec: &FilterSpec,
+        apps: &HashMap<PathBuf, Self::App>,
+        lifetime: Lifetime,
+    ) -> Result<u64, WfpError>;
+
+    /// Deletes a filter added through this session.
+    fn delete_filter(&self, id: u64) -> Result<(), WfpError>;
+}
+
 /// Open session with the Base Filtering Engine.
 #[derive(Debug)]
 pub struct Engine {
@@ -257,41 +320,40 @@ impl Engine {
         check("FwpmEngineOpen0", code)?;
         Ok(Self { handle })
     }
+}
 
-    /// Runs `body` in a WFP transaction: either all of its changes apply or
-    /// none of them do.
-    pub fn transaction<T>(
-        &self,
-        body: impl FnOnce(&Self) -> Result<T, WfpError>,
-    ) -> Result<T, WfpError> {
+impl Session for Engine {
+    type App = AppId;
+
+    fn begin(&self) -> Result<(), WfpError> {
         // SAFETY: `self.handle` is an open engine handle.
         check("FwpmTransactionBegin0", unsafe {
             fwp::FwpmTransactionBegin0(self.handle, 0)
-        })?;
-        match body(self) {
-            Ok(value) => {
-                // SAFETY: a transaction is open on this handle.
-                check("FwpmTransactionCommit0", unsafe {
-                    fwp::FwpmTransactionCommit0(self.handle)
-                })?;
-                Ok(value)
-            }
-            Err(error) => {
-                // SAFETY: a transaction is open on this handle. The abort
-                // result is ignored: the original error is more useful.
-                unsafe { fwp::FwpmTransactionAbort0(self.handle) };
-                Err(error)
-            }
-        }
+        })
     }
 
-    /// Registers the stop-internet provider.
-    ///
+    fn commit(&self) -> Result<(), WfpError> {
+        // SAFETY: `self.handle` is an open engine handle.
+        check("FwpmTransactionCommit0", unsafe {
+            fwp::FwpmTransactionCommit0(self.handle)
+        })
+    }
+
+    fn abort(&self) {
+        // SAFETY: `self.handle` is an open engine handle. The result is
+        // ignored: the error that led here is more useful.
+        unsafe { fwp::FwpmTransactionAbort0(self.handle) };
+    }
+
+    fn app(&self, path: &Path) -> Result<AppId, WfpError> {
+        AppId::for_path(path)
+    }
+
     /// The provider names no service on purpose: the Base Filtering Engine
     /// skips persistent objects of a provider whose service is not set to
     /// start automatically, and the baseline must apply even when the
     /// stop-internet service is disabled.
-    pub fn add_provider(&self, persistent: bool) -> Result<(), WfpError> {
+    fn add_provider(&self, persistent: bool) -> Result<(), WfpError> {
         let mut name = WideString::new("stop-internet");
         let mut description = WideString::new("Fail-closed kill switch for TUN-based VPN clients");
         let provider = fwp::FWPM_PROVIDER0 {
@@ -314,8 +376,7 @@ impl Engine {
         })
     }
 
-    /// Adds the stop-internet sublayer with the highest weight.
-    pub fn add_sublayer(&self, persistent: bool) -> Result<(), WfpError> {
+    fn add_sublayer(&self, persistent: bool) -> Result<(), WfpError> {
         let mut name = WideString::new("stop-internet");
         let mut provider_key = PROVIDER_KEY;
         let sublayer = fwp::FWPM_SUBLAYER0 {
@@ -340,12 +401,29 @@ impl Engine {
         })
     }
 
-    /// Adds one filter and returns its id. App ids of the filter's
-    /// executables must be present in `apps`.
-    ///
-    /// Persistent and boot-time filters need a static session and the
-    /// persistent provider and sublayer.
-    pub fn add_filter(
+    fn sublayer(&self) -> Result<Option<Lifetime>, WfpError> {
+        let mut sublayer: *mut fwp::FWPM_SUBLAYER0 = ptr::null_mut();
+        // SAFETY: the key outlives the call and `sublayer` is a valid out
+        // pointer.
+        let code = unsafe { fwp::FwpmSubLayerGetByKey0(self.handle, &SUBLAYER_KEY, &mut sublayer) };
+        if code as i32 == FWP_E_SUBLAYER_NOT_FOUND {
+            return Ok(None);
+        }
+        check("FwpmSubLayerGetByKey0", code)?;
+        // SAFETY: on success `sublayer` points to a sublayer allocated by
+        // WFP; its flags are read before it is released, once.
+        let flags = unsafe {
+            let flags = (*sublayer).flags;
+            fwp::FwpmFreeMemory0(ptr::from_mut(&mut sublayer).cast::<*mut c_void>());
+            flags
+        };
+        Ok(Some(Lifetime::of_object(
+            flags,
+            fwp::FWPM_SUBLAYER_FLAG_PERSISTENT,
+        )))
+    }
+
+    fn add_filter(
         &self,
         spec: &FilterSpec,
         apps: &AppIds,
@@ -401,14 +479,15 @@ impl Engine {
         Ok(id)
     }
 
-    /// Deletes a filter added through this session.
-    pub fn delete_filter(&self, id: u64) -> Result<(), WfpError> {
+    fn delete_filter(&self, id: u64) -> Result<(), WfpError> {
         // SAFETY: `self.handle` is an open engine handle.
         check("FwpmFilterDeleteById0", unsafe {
             fwp::FwpmFilterDeleteById0(self.handle, id)
         })
     }
+}
 
+impl Engine {
     /// Deletes a filter by key; works for boot-time filters too.
     pub(crate) fn delete_filter_by_key(&self, key: &GUID) -> Result<(), WfpError> {
         // SAFETY: `key` is valid for the duration of the call.
@@ -455,29 +534,6 @@ impl Engine {
         Ok(Some(Lifetime::of_object(
             flags,
             fwp::FWPM_PROVIDER_FLAG_PERSISTENT,
-        )))
-    }
-
-    /// Lifetime of the stop-internet sublayer, `None` if it does not exist.
-    pub fn sublayer(&self) -> Result<Option<Lifetime>, WfpError> {
-        let mut sublayer: *mut fwp::FWPM_SUBLAYER0 = ptr::null_mut();
-        // SAFETY: the key outlives the call and `sublayer` is a valid out
-        // pointer.
-        let code = unsafe { fwp::FwpmSubLayerGetByKey0(self.handle, &SUBLAYER_KEY, &mut sublayer) };
-        if code as i32 == FWP_E_SUBLAYER_NOT_FOUND {
-            return Ok(None);
-        }
-        check("FwpmSubLayerGetByKey0", code)?;
-        // SAFETY: on success `sublayer` points to a sublayer allocated by
-        // WFP; its flags are read before it is released, once.
-        let flags = unsafe {
-            let flags = (*sublayer).flags;
-            fwp::FwpmFreeMemory0(ptr::from_mut(&mut sublayer).cast::<*mut c_void>());
-            flags
-        };
-        Ok(Some(Lifetime::of_object(
-            flags,
-            fwp::FWPM_SUBLAYER_FLAG_PERSISTENT,
         )))
     }
 

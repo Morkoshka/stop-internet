@@ -10,7 +10,7 @@ use windows_sys::core::GUID;
 
 use crate::firewall::{Resolved, add_filters, resolve_apps};
 use crate::plan::Plan;
-use crate::wfp::{Engine, FilterInfo, Lifetime, WfpError, unless_gone};
+use crate::wfp::{Engine, FilterInfo, Lifetime, Session, WfpError, unless_gone};
 
 /// Result of installing the baseline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
