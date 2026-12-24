@@ -4,7 +4,8 @@
 ; the real work: the programs in Program Files, the service, the WFP filters
 ; and the autostart of the tray icon. Inno Setup adds the wizard in English or
 ; Russian, the entry in Settings > Apps, an optional Start menu folder and an
-; offline copy of the recovery guide and the licenses.
+; offline copy of the recovery guide, of the script that removes the filters
+; without the programs, and of the licenses.
 ;
 ; - Install: the programs are extracted to {tmp}, and {tmp}\stopinet.exe
 ;   install closes the running icons, stops the service, copies the programs,
@@ -89,9 +90,11 @@ Source: "{#Bin}\stopinet.exe"; Flags: dontcopy
 Source: "{#Bin}\stopinet-service.exe"; Flags: dontcopy
 Source: "{#Bin}\stopinet-tray.exe"; Flags: dontcopy
 Source: "..\config\stopinet.example.toml"; Flags: dontcopy
-; For reading without the network.
+; For the time without the network: the guide and the script that removes the
+; filters when the programs do not start.
 Source: "..\docs\recovery.md"; DestDir: "{app}\docs"
 Source: "..\docs\recovery.ru.md"; DestDir: "{app}\docs"
+Source: "..\tools\remove-filters.ps1"; DestDir: "{app}"
 Source: "..\config\stopinet.example.toml"; DestDir: "{app}"; DestName: "config.example.toml"
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 ; Written by tools/build-installer.ps1: the libraries in the programs, and the
