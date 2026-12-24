@@ -48,17 +48,17 @@ function Find-Iscc {
 Push-Location $root
 try {
     if (-not $SkipBuild) {
-        cargo build --workspace --release
+        cargo build --workspace --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed.' }
     }
-    $metadata = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+    $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
     $version = ($metadata.packages | Where-Object { $_.name -eq 'stopinet-cli' }).version
     if (-not $version) { throw 'No version of stopinet-cli in cargo metadata.' }
 
     # The icon of Setup, where installer\stop-internet.iss expects it.
     New-Item -ItemType Directory -Force -Path 'target\icon' | Out-Null
-    cargo run --quiet --release -p stopinet-icon --example ico -- 'target\icon\stop-internet.ico'
+    cargo run --quiet --release --locked -p stopinet-icon --example ico -- 'target\icon\stop-internet.ico'
     if ($LASTEXITCODE -ne 0) { throw 'Writing the icon failed.' }
 
     $iscc = Find-Iscc

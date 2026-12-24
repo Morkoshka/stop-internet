@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   release:
-    runs-on: windows-latest
+    runs-on: windows-2025
     permissions:
       # The draft release.
       contents: write
