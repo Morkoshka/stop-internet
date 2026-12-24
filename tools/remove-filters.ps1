@@ -585,8 +585,9 @@ if ($clean) {
 $serviceEnabled = Test-ServiceEnabled
 if ($serviceEnabled) {
     Write-Host ''
-    Write-Host 'The service is not disabled. It brings the filters back when it starts again, at the'
-    Write-Host 'latest with Windows. Disable it, then run this script once more:'
+    Write-Host 'The service is not disabled. It brings the filters back: within a minute if it still'
+    Write-Host 'runs, otherwise when it starts again, at the latest with Windows. Disable it, then'
+    Write-Host 'run this script once more:'
     Write-Host "  Set-Service $service -StartupType Disabled"
 }
 
