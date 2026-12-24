@@ -8,7 +8,7 @@ use windows_sys::core::GUID;
 
 use crate::firewall::{add_filters, resolve_apps};
 use crate::plan::Plan;
-use crate::wfp::{Engine, FilterInfo, Lifetime, WfpError};
+use crate::wfp::{Engine, FilterInfo, Lifetime, WfpError, unless_gone};
 
 /// Result of installing the baseline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,14 +51,14 @@ pub fn install_baseline(plan: &Plan) -> Result<BaselineReport, WfpError> {
             Some(_) => return Err(owned_by_trial("FwpmSubLayerGetByKey0")),
         }
         for key in keys(&existing, Lifetime::Persistent) {
-            e.delete_filter_by_key(&key)?;
+            unless_gone(e.delete_filter_by_key(&key))?;
         }
         add_filters(e, &baseline.filters, &apps, Lifetime::Persistent)
     })?;
 
     let boot_time = engine.transaction(|e| {
         for key in keys(&existing, Lifetime::BootTime) {
-            e.delete_filter_by_key(&key)?;
+            unless_gone(e.delete_filter_by_key(&key))?;
         }
         add_filters(e, &baseline.filters, &apps, Lifetime::BootTime)
     });

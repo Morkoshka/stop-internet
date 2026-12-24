@@ -149,6 +149,7 @@ pub fn run(
             };
             let _ = command.reply.send(response);
         }
+        keeper.check(selection.mode(), log)?;
     }
 
     // Requests still queued are dropped, so their clients hear at once that

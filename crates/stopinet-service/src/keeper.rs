@@ -1,9 +1,10 @@
 //! Keeps the filters in line with the mode and the tunnel.
 //!
 //! The [`Keeper`] decides what has to be in the Base Filtering Engine and
-//! what to do when a call fails. It reaches Windows only through [`System`],
-//! so that the tests can put a stand-in there.
+//! what to do when a call fails or filters disappear. It reaches Windows only
+//! through [`System`], so that the tests can put a stand-in there.
 
+use std::fmt;
 use std::net::IpAddr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use stopinet_core::config::Config;
 use stopinet_core::policy::{Mode, Policy, Scope, TunnelState};
 use stopinet_win::persistent;
 use stopinet_win::{
-    ApplyReport, BaselineReport, Environment, Firewall, Observation, Plan, WfpError,
+    ApplyReport, BaselineReport, Environment, Firewall, Inventory, Observation, Plan, WfpError,
 };
 
 use crate::log::Log;
@@ -26,12 +27,21 @@ const RETRY_PAUSES: [Duration; 2] = [Duration::from_millis(200), Duration::from_
 /// closes with the service, and the baseline blocks.
 const RETRY_LIMIT: Duration = Duration::from_secs(2);
 
+/// How often the filters are checked, see [`Keeper::check`].
+const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Checks that may fail in a row. After that the service cannot know what is
+/// in place and starts over.
+const MAX_FAILED_CHECKS: u32 = 3;
+
 /// What the keeper needs from Windows.
 pub trait System {
     /// Installs the persistent rules of the plan, replacing earlier ones.
     fn install_baseline(&mut self, plan: &Plan) -> Result<BaselineReport, WfpError>;
     /// Replaces the filters of the dynamic session with those of the plan.
     fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError>;
+    /// Counts the filters of stop-internet that are in place.
+    fn inventory(&mut self) -> Result<Inventory, WfpError>;
     /// The current time.
     fn now(&self) -> Instant;
     /// Waits before the next attempt.
@@ -74,6 +84,12 @@ impl System for Windows {
         firewall.apply(plan)
     }
 
+    /// Through a session of its own, so that it also tells when the dynamic
+    /// session is gone with all its filters.
+    fn inventory(&mut self) -> Result<Inventory, WfpError> {
+        persistent::inventory()
+    }
+
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -87,6 +103,43 @@ impl System for Windows {
 /// addresses.
 type Situation = (Mode, TunnelState, Option<u64>, Vec<IpAddr>);
 
+/// Filters that should be in place and are not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lost {
+    persistent: usize,
+    boot_time: usize,
+    session: usize,
+}
+
+impl Lost {
+    /// Compares what was installed with what is there. Boot-time copies that
+    /// could not be installed in the first place are not in the report, so
+    /// they do not count as lost. `None` if everything is there.
+    fn find(baseline: &BaselineReport, session: usize, found: &Inventory) -> Option<Self> {
+        let lost = Self {
+            persistent: baseline.persistent.saturating_sub(found.persistent),
+            boot_time: baseline.boot_time.saturating_sub(found.boot_time),
+            session: session.saturating_sub(found.dynamic),
+        };
+        (lost.baseline() || lost.session > 0).then_some(lost)
+    }
+
+    /// Something of the baseline is lost.
+    fn baseline(self) -> bool {
+        self.persistent > 0 || self.boot_time > 0
+    }
+}
+
+impl fmt::Display for Lost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} persistent, {} boot-time, {} session",
+            self.persistent, self.boot_time, self.session
+        )
+    }
+}
+
 /// Keeps the filters in line with the mode and the tunnel.
 #[derive(Debug)]
 pub struct Keeper<'a, S> {
@@ -97,12 +150,19 @@ pub struct Keeper<'a, S> {
     seen: Observation,
     /// What the rules in place were made for.
     applied: Option<Situation>,
+    /// The baseline as installed; empty in session-only mode.
+    baseline: BaselineReport,
+    /// Number of filters in the session.
+    session: usize,
+    next_check: Instant,
+    failed_checks: u32,
 }
 
 impl<'a, S: System> Keeper<'a, S> {
     /// Changes nothing yet. The tunnel counts as down until
     /// [`see`](Self::see).
     pub fn new(config: &'a Config, session_only: bool, system: S) -> Self {
+        let next_check = system.now() + CHECK_INTERVAL;
         Self {
             config,
             session_only,
@@ -114,6 +174,10 @@ impl<'a, S: System> Keeper<'a, S> {
                 note: None,
             },
             applied: None,
+            baseline: BaselineReport::default(),
+            session: 0,
+            next_check,
+            failed_checks: 0,
         }
     }
 
@@ -122,17 +186,16 @@ impl<'a, S: System> Keeper<'a, S> {
         self.seen.state
     }
 
-    /// Installs the persistent part of the policy. It is the same for every
-    /// mode and tunnel state. In session-only mode there is none.
+    /// Installs the persistent part of the policy. In session-only mode there
+    /// is none.
     pub fn install_baseline(&mut self, log: &mut Log) -> Result<(), String> {
         if self.session_only {
             return Ok(());
         }
-        let policy = Policy::build(self.config, Mode::TunnelOnly, TunnelState::Down);
-        let plan = Plan::build(&policy, &Environment::default());
+        let plan = self.baseline_plan();
         let report = retry(
             &mut self.system,
-            |system| system.install_baseline(&plan),
+            |system, _| system.install_baseline(&plan),
             |error| {
                 log.write(format_args!(
                     "cannot install the baseline, trying again: {error}"
@@ -140,12 +203,24 @@ impl<'a, S: System> Keeper<'a, S> {
             },
         )
         .map_err(|e| format!("cannot install the baseline: {}", explain(&e)))?;
+        self.baseline_installed(report, log);
+        Ok(())
+    }
+
+    /// The persistent rules. They are the same for every mode and tunnel
+    /// state.
+    fn baseline_plan(&self) -> Plan {
+        let policy = Policy::build(self.config, Mode::TunnelOnly, TunnelState::Down);
+        Plan::build(&policy, &Environment::default())
+    }
+
+    fn baseline_installed(&mut self, report: BaselineReport, log: &mut Log) {
         log.write(format_args!(
             "baseline installed: {} persistent filters, {} boot-time copies",
             report.persistent, report.boot_time
         ));
         write_notes(&report.warnings, log);
-        Ok(())
+        self.baseline = report;
     }
 
     /// Takes note of the tunnel. The rules follow with
@@ -180,43 +255,101 @@ impl<'a, S: System> Keeper<'a, S> {
         } else {
             plan.only(Scope::Session)
         };
-        let report = retry(
+        // Session rules need the sublayer of the baseline. When it is gone,
+        // the baseline is gone too and nothing blocks, so it comes first.
+        let baseline = (!self.session_only).then(|| self.baseline_plan());
+        let mut installed = None;
+        let result = retry(
             &mut self.system,
-            |system| system.apply(&plan),
+            |system, previous| {
+                if let Some(baseline) = &baseline
+                    && previous.is_some_and(WfpError::is_foundation_missing)
+                {
+                    installed = Some(system.install_baseline(baseline)?);
+                }
+                system.apply(&plan)
+            },
             |error| {
                 log.write(format_args!(
                     "cannot apply the rules, trying again: {error}"
                 ));
             },
-        )
-        .map_err(|e| format!("cannot apply the rules: {}", explain(&e)))?;
+        );
+        if let Some(report) = installed {
+            self.baseline_installed(report, log);
+        }
+        let report = result.map_err(|e| format!("cannot apply the rules: {}", explain(&e)))?;
         log.write(format_args!(
             "mode {mode:?}, tunnel {}: {} filters in the session",
             self.seen.state.word(),
             report.filters
         ));
         write_notes(&report.warnings, log);
+        self.session = report.filters;
         self.applied = Some(situation);
         Ok(())
     }
+
+    /// Once a minute looks whether the filters are still there, and puts them
+    /// back if another program removed them. Call it as often as convenient.
+    pub fn check(&mut self, mode: Mode, log: &mut Log) -> Result<(), String> {
+        let now = self.system.now();
+        if now < self.next_check {
+            return Ok(());
+        }
+        self.next_check = now + CHECK_INTERVAL;
+
+        let found = match self.system.inventory() {
+            Ok(found) => found,
+            Err(error) => {
+                self.failed_checks += 1;
+                if self.failed_checks == MAX_FAILED_CHECKS {
+                    return Err(format!("cannot check the filters: {}", explain(&error)));
+                }
+                log.write(format_args!(
+                    "cannot check the filters, trying again in a minute: {error}"
+                ));
+                return Ok(());
+            }
+        };
+        self.failed_checks = 0;
+
+        if let Some(lost) = Lost::find(&self.baseline, self.session, &found) {
+            log.write(format_args!(
+                "filters are missing: {lost}; installing them again"
+            ));
+            if lost.baseline() {
+                self.install_baseline(log)?;
+            }
+            if lost.session > 0 {
+                self.applied = None;
+            }
+        }
+        self.apply(mode, log)
+    }
 }
 
-/// Tries a change up to three times, with short pauses. `failed` hears about
-/// every error that is followed by another attempt.
+/// Tries a change up to three times, with short pauses. An attempt gets the
+/// error of the previous one. `failed` hears about every error that is
+/// followed by another attempt.
 fn retry<S: System, T>(
     system: &mut S,
-    mut attempt: impl FnMut(&mut S) -> Result<T, WfpError>,
+    mut attempt: impl FnMut(&mut S, Option<&WfpError>) -> Result<T, WfpError>,
     mut failed: impl FnMut(&WfpError),
 ) -> Result<T, WfpError> {
     let started = system.now();
+    let mut previous = None;
     for pause in RETRY_PAUSES {
-        match attempt(system) {
-            Err(error) if system.now() + pause < started + RETRY_LIMIT => failed(&error),
+        match attempt(system, previous.as_ref()) {
+            Err(error) if system.now() + pause < started + RETRY_LIMIT => {
+                failed(&error);
+                previous = Some(error);
+            }
             result => return result,
         }
         system.pause(pause);
     }
-    attempt(system)
+    attempt(system, previous.as_ref())
 }
 
 fn write_notes(warnings: &[String], log: &mut Log) {
@@ -248,6 +381,8 @@ mod tests {
     use super::*;
 
     const LUID: u64 = 7;
+    const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
+    const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
 
     /// The Base Filtering Engine of the tests.
     #[derive(Debug)]
@@ -257,6 +392,13 @@ mod tests {
         failures: VecDeque<u32>,
         /// Time that every such call takes.
         delay: Duration,
+        /// The boot-time copies cannot be installed.
+        no_boot_time: bool,
+        /// Filters in place.
+        there: Inventory,
+        /// The next checks fail.
+        failing_checks: usize,
+        checks: usize,
         baselines: usize,
         /// Plans of the session, the last one is in place.
         sessions: Vec<Plan>,
@@ -269,6 +411,10 @@ mod tests {
                 now: Instant::now(),
                 failures: VecDeque::new(),
                 delay: Duration::ZERO,
+                no_boot_time: false,
+                there: Inventory::default(),
+                failing_checks: 0,
+                checks: 0,
                 baselines: 0,
                 sessions: Vec::new(),
                 pauses: Vec::new(),
@@ -294,9 +440,15 @@ mod tests {
             self.call()?;
             self.baselines += 1;
             assert_eq!(plan, &plan.only(Scope::Persistent));
+            self.there.persistent = plan.filters.len();
+            self.there.boot_time = if self.no_boot_time {
+                0
+            } else {
+                plan.filters.len()
+            };
             Ok(BaselineReport {
-                persistent: plan.filters.len(),
-                boot_time: plan.filters.len(),
+                persistent: self.there.persistent,
+                boot_time: self.there.boot_time,
                 warnings: Vec::new(),
             })
         }
@@ -304,10 +456,23 @@ mod tests {
         fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError> {
             self.call()?;
             self.sessions.push(plan.clone());
+            self.there.dynamic = plan.filters.len();
             Ok(ApplyReport {
                 filters: plan.filters.len(),
                 warnings: Vec::new(),
             })
+        }
+
+        fn inventory(&mut self) -> Result<Inventory, WfpError> {
+            self.checks += 1;
+            if self.failing_checks > 0 {
+                self.failing_checks -= 1;
+                return Err(WfpError {
+                    operation: "FwpmTest0",
+                    code: 31,
+                });
+            }
+            Ok(self.there.clone())
         }
 
         fn now(&self) -> Instant {
@@ -464,10 +629,198 @@ apps = ['C:\games\game.exe']
             delay: RETRY_LIMIT,
             ..Fake::default()
         };
-        let result = retry(&mut fake, Fake::call, |_| panic!("no second attempt"));
+        let result = retry(
+            &mut fake,
+            |fake, _| fake.call(),
+            |_| panic!("no second attempt"),
+        );
         assert!(result.is_err());
         assert_eq!(fake.failures.len(), 8);
         assert!(fake.pauses.is_empty());
+    }
+
+    /// A keeper after the start of the service, with the tunnel up.
+    fn started<'a>(config: &'a Config, session_only: bool, log: &mut TestLog) -> Keeper<'a, Fake> {
+        let mut keeper = Keeper::new(config, session_only, Fake::default());
+        keeper.install_baseline(&mut log.log).unwrap();
+        keeper.see(up(), &mut log.log);
+        keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
+        keeper
+    }
+
+    /// A minute later.
+    fn check(keeper: &mut Keeper<'_, Fake>, log: &mut TestLog) -> Result<(), String> {
+        keeper.system.now += CHECK_INTERVAL;
+        keeper.check(Mode::TunnelOnly, &mut log.log)
+    }
+
+    #[test]
+    fn lost_filters_are_counted() {
+        let installed = BaselineReport {
+            persistent: 14,
+            boot_time: 14,
+            ..BaselineReport::default()
+        };
+        let there = |persistent, boot_time, dynamic| Inventory {
+            persistent,
+            boot_time,
+            dynamic,
+            ..Inventory::default()
+        };
+        let lost = |persistent, boot_time, session| Lost {
+            persistent,
+            boot_time,
+            session,
+        };
+        let find = |found| Lost::find(&installed, 6, &found);
+        assert_eq!(find(there(14, 14, 6)), None);
+        // More than expected is not a loss.
+        assert_eq!(find(there(15, 28, 7)), None);
+        assert_eq!(find(there(13, 14, 6)), Some(lost(1, 0, 0)));
+        assert_eq!(find(there(14, 0, 6)), Some(lost(0, 14, 0)));
+        assert_eq!(find(there(14, 14, 5)), Some(lost(0, 0, 1)));
+        // One kind does not make up for another.
+        assert_eq!(find(there(0, 28, 20)), Some(lost(14, 0, 0)));
+        assert!(!lost(0, 0, 1).baseline());
+        assert!(lost(1, 0, 0).baseline() && lost(0, 1, 0).baseline());
+
+        // Session-only: nothing persistent is expected.
+        let none = BaselineReport::default();
+        assert_eq!(Lost::find(&none, 20, &there(0, 0, 20)), None);
+        // The boot-time copies could not be installed.
+        let no_copies = BaselineReport {
+            boot_time: 0,
+            ..installed
+        };
+        assert_eq!(Lost::find(&no_copies, 6, &there(14, 0, 6)), None);
+    }
+
+    #[test]
+    fn filters_are_checked_once_a_minute() {
+        let config = config();
+        let mut log = TestLog::new("interval");
+        let mut keeper = started(&config, false, &mut log);
+        let before = log.text();
+        for _ in 0..90 {
+            keeper.system.now += Duration::from_secs(2);
+            keeper.check(Mode::TunnelOnly, &mut log.log).unwrap();
+        }
+        assert_eq!(keeper.system.checks, 3);
+        // All there: nothing is touched and nothing is written.
+        assert_eq!(keeper.system.baselines, 1);
+        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(log.text(), before);
+    }
+
+    #[test]
+    fn a_missing_baseline_is_installed_again() {
+        let config = config();
+        let mut log = TestLog::new("lost-baseline");
+        let mut keeper = started(&config, false, &mut log);
+        keeper.system.there.persistent -= 1;
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.baselines, 2);
+        // The session is complete and stays.
+        assert_eq!(keeper.system.sessions.len(), 1);
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.baselines, 2);
+        let text = log.text();
+        let missing = "filters are missing: 1 persistent, 0 boot-time, 0 session";
+        assert_eq!(text.matches(missing).count(), 1, "{text}");
+        assert_eq!(text.matches("baseline installed").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn everything_missing_is_installed_again() {
+        let config = config();
+        let mut log = TestLog::new("lost-all");
+        let mut keeper = started(&config, false, &mut log);
+        let complete = keeper.system.there.clone();
+        keeper.system.there = Inventory::default();
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.there, complete);
+
+        // Without a baseline of its own the session has all rules.
+        let mut keeper = started(&config, true, &mut log);
+        let complete = keeper.system.there.clone();
+        keeper.system.there = Inventory::default();
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.there, complete);
+        assert_eq!(keeper.system.baselines, 0);
+    }
+
+    #[test]
+    fn missing_copies_for_the_boot_are_no_reason_to_repeat() {
+        let config = config();
+        let mut log = TestLog::new("boot-time");
+        let mut keeper = started(&config, false, &mut log);
+        // Gone, and they cannot be installed again: one attempt is enough.
+        keeper.system.there.boot_time = 0;
+        keeper.system.no_boot_time = true;
+        for _ in 0..3 {
+            check(&mut keeper, &mut log).unwrap();
+        }
+        assert_eq!(keeper.system.baselines, 2);
+    }
+
+    #[test]
+    fn a_baseline_that_cannot_return_ends_the_service() {
+        let config = config();
+        let mut log = TestLog::new("no-return");
+        let mut keeper = started(&config, false, &mut log);
+        keeper.system.there = Inventory::default();
+        keeper.system.failures = VecDeque::from([31; 9]);
+        let error = check(&mut keeper, &mut log).unwrap_err();
+        assert!(
+            error.starts_with("cannot install the baseline: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_change_of_the_rules_brings_a_lost_baseline_back() {
+        let config = config();
+        let mut log = TestLog::new("no-sublayer");
+        for code in [FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND] {
+            let mut keeper = started(&config, false, &mut log);
+            keeper.system.there = Inventory::default();
+            keeper.system.failures = VecDeque::from([code]);
+            keeper.apply(Mode::Proxy, &mut log.log).unwrap();
+            assert_eq!(keeper.system.baselines, 2);
+            assert!(keeper.system.there.persistent > 0);
+            check(&mut keeper, &mut log).unwrap();
+            assert_eq!(keeper.system.baselines, 2);
+        }
+
+        // Other errors do not touch it.
+        let mut keeper = started(&config, false, &mut log);
+        keeper.system.failures = VecDeque::from([31]);
+        keeper.apply(Mode::Proxy, &mut log.log).unwrap();
+        assert_eq!(keeper.system.baselines, 1);
+        // Nor is there one to install in session-only mode.
+        let mut keeper = started(&config, true, &mut log);
+        keeper.system.failures = VecDeque::from([FWP_E_SUBLAYER_NOT_FOUND; 3]);
+        assert!(keeper.apply(Mode::Proxy, &mut log.log).is_err());
+        assert_eq!(keeper.system.baselines, 0);
+    }
+
+    #[test]
+    fn checks_may_fail_twice_in_a_row() {
+        let config = config();
+        let mut log = TestLog::new("failed-checks");
+        let mut keeper = started(&config, false, &mut log);
+        for _ in 0..3 {
+            keeper.system.failing_checks = 2;
+            for _ in 0..3 {
+                check(&mut keeper, &mut log).unwrap();
+            }
+        }
+        keeper.system.failing_checks = 3;
+        check(&mut keeper, &mut log).unwrap();
+        check(&mut keeper, &mut log).unwrap();
+        let error = check(&mut keeper, &mut log).unwrap_err();
+        assert!(error.starts_with("cannot check the filters: "), "{error}");
+        assert_eq!(keeper.system.baselines, 1);
     }
 
     #[test]

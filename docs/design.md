@@ -229,6 +229,14 @@ every mode and state.
   net. On a change it rebuilds the session rules. The tunnel is "up"
   when an adapter with the configured alias and driver exists and is
   operational.
+- **Missing filters.** Once a minute the service counts its filters and
+  compares them with what it installed. If another program removed some, it
+  installs the baseline again, with the provider and the sublayer if they
+  are gone too, and then the session rules, and logs what was missing.
+  Until then, for a minute at most, a missing baseline blocks nothing. A
+  check that fails is repeated a minute later; the third failure in a row
+  ends the service with an error, so that it starts over. Boot-time copies
+  that could not be installed do not count as missing.
 - **Sleep and wake-up.** On `PBT_APMRESUMEAUTOMATIC`, sent on every wake-up
   from sleep or hibernation, "normal internet" ends and the tunnel is
   checked again. The protected modes stay as they were. In the manual tests

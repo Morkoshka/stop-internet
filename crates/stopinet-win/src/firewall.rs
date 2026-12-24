@@ -8,7 +8,7 @@ use stopinet_core::policy::SYSTEM_SERVICES_APP;
 use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND};
 
 use crate::plan::{FilterSpec, Plan};
-use crate::wfp::{AppId, AppIds, Engine, Lifetime, WfpError};
+use crate::wfp::{AppId, AppIds, Engine, Lifetime, WfpError, unless_gone};
 
 /// Result of applying a plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,7 +76,8 @@ impl Firewall {
     }
 
     /// Replaces the active filters with the filters of `plan` in one
-    /// transaction. On error the previous filters stay in place.
+    /// transaction. On error the previous filters stay in place. Previous
+    /// filters that are already gone do not matter.
     pub fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError> {
         let (apps, mut warnings) = resolve_apps(&plan.filters);
         warnings.extend(plan.skipped.iter().map(|s| s.reason.clone()));
@@ -84,7 +85,7 @@ impl Firewall {
         let previous = &self.active;
         let added = self.engine.transaction(|engine| {
             for &id in previous {
-                engine.delete_filter(id)?;
+                unless_gone(engine.delete_filter(id))?;
             }
             add_filters(engine, &plan.filters, &apps, Lifetime::Dynamic)
         })?;

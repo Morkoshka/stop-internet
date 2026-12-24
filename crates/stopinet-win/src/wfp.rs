@@ -63,6 +63,17 @@ impl WfpError {
         self.code as i32 == FWP_E_ALREADY_EXISTS
     }
 
+    /// The filter to delete does not exist.
+    pub fn is_filter_not_found(&self) -> bool {
+        self.code as i32 == FWP_E_FILTER_NOT_FOUND
+    }
+
+    /// The provider or the sublayer that new filters belong to does not
+    /// exist. Both are persistent and part of the baseline.
+    pub fn is_foundation_missing(&self) -> bool {
+        [FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND].contains(&(self.code as i32))
+    }
+
     fn name(&self) -> Option<&'static str> {
         let names = [
             (ERROR_ACCESS_DENIED as i32, "ERROR_ACCESS_DENIED"),
@@ -102,6 +113,16 @@ fn check(operation: &'static str, code: u32) -> Result<(), WfpError> {
         Ok(())
     } else {
         Err(WfpError { operation, code })
+    }
+}
+
+/// Result of deleting a filter to replace it: one that is already gone, for
+/// example removed by another program, is as good as deleted. Any other error
+/// stays an error, so that the transaction is rolled back.
+pub(crate) fn unless_gone(deleted: Result<(), WfpError>) -> Result<(), WfpError> {
+    match deleted {
+        Err(error) if error.is_filter_not_found() => Ok(()),
+        other => other,
     }
 }
 
@@ -729,6 +750,41 @@ mod tests {
     fn guids_compare_by_value() {
         assert!(same_guid(&PROVIDER_KEY, &PROVIDER_KEY));
         assert!(!same_guid(&PROVIDER_KEY, &SUBLAYER_KEY));
+    }
+
+    #[test]
+    fn only_a_filter_that_is_gone_counts_as_deleted() {
+        let failed = |code: i32| WfpError {
+            operation: "FwpmFilterDeleteById0",
+            code: code as u32,
+        };
+        assert_eq!(unless_gone(Ok(())), Ok(()));
+        assert_eq!(unless_gone(Err(failed(FWP_E_FILTER_NOT_FOUND))), Ok(()));
+        for code in [
+            FWP_E_NOT_FOUND,
+            FWP_E_PROVIDER_NOT_FOUND,
+            FWP_E_SUBLAYER_NOT_FOUND,
+            FWP_E_IN_USE,
+            FWP_E_WRONG_SESSION,
+            ERROR_ACCESS_DENIED as i32,
+        ] {
+            assert_eq!(unless_gone(Err(failed(code))), Err(failed(code)));
+        }
+    }
+
+    #[test]
+    fn a_missing_provider_or_sublayer_is_recognized() {
+        let missing = |code: i32| {
+            WfpError {
+                operation: "FwpmFilterAdd0",
+                code: code as u32,
+            }
+            .is_foundation_missing()
+        };
+        assert!(missing(FWP_E_PROVIDER_NOT_FOUND));
+        assert!(missing(FWP_E_SUBLAYER_NOT_FOUND));
+        assert!(!missing(FWP_E_FILTER_NOT_FOUND));
+        assert!(!missing(FWP_E_LAYER_NOT_FOUND));
     }
 
     #[test]
