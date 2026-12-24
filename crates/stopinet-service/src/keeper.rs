@@ -1,16 +1,20 @@
 //! Keeps the filters in line with the mode and the tunnel.
 //!
 //! The [`Keeper`] decides what has to be in the Base Filtering Engine and
-//! what to do when a call fails or filters disappear. It reaches Windows only
-//! through [`System`], so that the tests can put a stand-in there.
+//! what to do when a call fails, filters disappear or a program turns up. It
+//! reaches Windows only through [`System`], so that the tests can put a
+//! stand-in there.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use stopinet_core::config::Config;
 use stopinet_core::policy::{Mode, Policy, Scope, TunnelState};
+use stopinet_win::firewall::{app_exists, file_name};
 use stopinet_win::persistent;
 use stopinet_win::{
     ApplyReport, BaselineReport, Environment, Firewall, Inventory, Observation, Plan, WfpError,
@@ -42,6 +46,8 @@ pub trait System {
     fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError>;
     /// Counts the filters of stop-internet that are in place.
     fn inventory(&mut self) -> Result<Inventory, WfpError>;
+    /// Whether a skipped program can get its filters now.
+    fn app_exists(&self, path: &Path) -> bool;
     /// The current time.
     fn now(&self) -> Instant;
     /// Waits before the next attempt.
@@ -88,6 +94,10 @@ impl System for Windows {
     /// session is gone with all its filters.
     fn inventory(&mut self) -> Result<Inventory, WfpError> {
         persistent::inventory()
+    }
+
+    fn app_exists(&self, path: &Path) -> bool {
+        app_exists(path)
     }
 
     fn now(&self) -> Instant {
@@ -152,8 +162,8 @@ pub struct Keeper<'a, S> {
     applied: Option<Situation>,
     /// The baseline as installed; empty in session-only mode.
     baseline: BaselineReport,
-    /// Number of filters in the session.
-    session: usize,
+    /// The rules of the session as applied.
+    session: ApplyReport,
     next_check: Instant,
     failed_checks: u32,
 }
@@ -175,7 +185,7 @@ impl<'a, S: System> Keeper<'a, S> {
             },
             applied: None,
             baseline: BaselineReport::default(),
-            session: 0,
+            session: ApplyReport::default(),
             next_check,
             failed_checks: 0,
         }
@@ -285,13 +295,15 @@ impl<'a, S: System> Keeper<'a, S> {
             report.filters
         ));
         write_notes(&report.warnings, log);
-        self.session = report.filters;
+        self.session = report;
         self.applied = Some(situation);
         Ok(())
     }
 
     /// Once a minute looks whether the filters are still there, and puts them
-    /// back if another program removed them. Call it as often as convenient.
+    /// back if another program removed them. Programs that were not found
+    /// get their filters when they have turned up. Call it as often as
+    /// convenient.
     pub fn check(&mut self, mode: Mode, log: &mut Log) -> Result<(), String> {
         let now = self.system.now();
         if now < self.next_check {
@@ -314,18 +326,34 @@ impl<'a, S: System> Keeper<'a, S> {
         };
         self.failed_checks = 0;
 
-        if let Some(lost) = Lost::find(&self.baseline, self.session, &found) {
+        let lost = Lost::find(&self.baseline, self.session.filters, &found);
+        if let Some(lost) = lost {
             log.write(format_args!(
                 "filters are missing: {lost}; installing them again"
             ));
-            if lost.baseline() {
-                self.install_baseline(log)?;
-            }
-            if lost.session > 0 {
-                self.applied = None;
-            }
+        }
+        let baseline_apps = self.found(&self.baseline.skipped_apps);
+        let session_apps = self.found(&self.session.skipped_apps);
+        for app in baseline_apps.union(&session_apps) {
+            log.write(format_args!("app {} found", file_name(app)));
+        }
+
+        if lost.is_some_and(Lost::baseline) || !baseline_apps.is_empty() {
+            self.install_baseline(log)?;
+        }
+        if lost.is_some_and(|l| l.session > 0) || !session_apps.is_empty() {
+            self.applied = None;
         }
         self.apply(mode, log)
+    }
+
+    /// Which of the skipped programs are there now.
+    fn found(&self, skipped: &[PathBuf]) -> BTreeSet<PathBuf> {
+        skipped
+            .iter()
+            .filter(|path| self.system.app_exists(path))
+            .cloned()
+            .collect()
     }
 }
 
@@ -376,7 +404,6 @@ fn explain(error: &WfpError) -> String {
 mod tests {
     use std::collections::VecDeque;
     use std::fs;
-    use std::path::PathBuf;
 
     use super::*;
 
@@ -394,6 +421,8 @@ mod tests {
         delay: Duration,
         /// The boot-time copies cannot be installed.
         no_boot_time: bool,
+        /// Programs whose files are missing.
+        absent: BTreeSet<PathBuf>,
         /// Filters in place.
         there: Inventory,
         /// The next checks fail.
@@ -412,6 +441,7 @@ mod tests {
                 failures: VecDeque::new(),
                 delay: Duration::ZERO,
                 no_boot_time: false,
+                absent: BTreeSet::new(),
                 there: Inventory::default(),
                 failing_checks: 0,
                 checks: 0,
@@ -433,6 +463,23 @@ mod tests {
                 None => Ok(()),
             }
         }
+
+        /// Filters of the plan that can be installed, and the programs that
+        /// the others need.
+        fn resolve(&self, plan: &Plan) -> (usize, Vec<PathBuf>) {
+            let missing = |path: &PathBuf| self.absent.contains(path);
+            let skipped: Vec<&PathBuf> = plan
+                .filters
+                .iter()
+                .filter_map(|f| f.app_path())
+                .filter(|path| missing(path))
+                .collect();
+            let apps: BTreeSet<&PathBuf> = skipped.iter().copied().collect();
+            (
+                plan.filters.len() - skipped.len(),
+                apps.into_iter().cloned().collect(),
+            )
+        }
     }
 
     impl System for Fake {
@@ -440,15 +487,13 @@ mod tests {
             self.call()?;
             self.baselines += 1;
             assert_eq!(plan, &plan.only(Scope::Persistent));
-            self.there.persistent = plan.filters.len();
-            self.there.boot_time = if self.no_boot_time {
-                0
-            } else {
-                plan.filters.len()
-            };
+            let (filters, skipped_apps) = self.resolve(plan);
+            self.there.persistent = filters;
+            self.there.boot_time = if self.no_boot_time { 0 } else { filters };
             Ok(BaselineReport {
                 persistent: self.there.persistent,
                 boot_time: self.there.boot_time,
+                skipped_apps,
                 warnings: Vec::new(),
             })
         }
@@ -456,9 +501,11 @@ mod tests {
         fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError> {
             self.call()?;
             self.sessions.push(plan.clone());
-            self.there.dynamic = plan.filters.len();
+            let (filters, skipped_apps) = self.resolve(plan);
+            self.there.dynamic = filters;
             Ok(ApplyReport {
-                filters: plan.filters.len(),
+                filters,
+                skipped_apps,
                 warnings: Vec::new(),
             })
         }
@@ -473,6 +520,10 @@ mod tests {
                 });
             }
             Ok(self.there.clone())
+        }
+
+        fn app_exists(&self, path: &Path) -> bool {
+            !self.absent.contains(path)
         }
 
         fn now(&self) -> Instant {
@@ -513,20 +564,23 @@ mod tests {
         }
     }
 
+    const DAEMON: &str = r"C:\vpn\daemon.exe";
+    const GAME: &str = r"C:\games\game.exe";
+
     fn config() -> Config {
-        Config::from_toml(
+        Config::from_toml(&format!(
             r#"
 [tunnel]
 adapter_name = "vpn-tun"
 driver = "Wintun"
 
 [client]
-tunnel_apps = ['C:\vpn\daemon.exe']
+tunnel_apps = ['{DAEMON}']
 
 [direct]
-apps = ['C:\games\game.exe']
-"#,
-        )
+apps = ['{GAME}']
+"#
+        ))
         .unwrap()
     }
 
@@ -641,7 +695,21 @@ apps = ['C:\games\game.exe']
 
     /// A keeper after the start of the service, with the tunnel up.
     fn started<'a>(config: &'a Config, session_only: bool, log: &mut TestLog) -> Keeper<'a, Fake> {
-        let mut keeper = Keeper::new(config, session_only, Fake::default());
+        started_without(&[], config, session_only, log)
+    }
+
+    /// The same when some programs are missing.
+    fn started_without<'a>(
+        absent: &[&str],
+        config: &'a Config,
+        session_only: bool,
+        log: &mut TestLog,
+    ) -> Keeper<'a, Fake> {
+        let fake = Fake {
+            absent: absent.iter().map(PathBuf::from).collect(),
+            ..Fake::default()
+        };
+        let mut keeper = Keeper::new(config, session_only, fake);
         keeper.install_baseline(&mut log.log).unwrap();
         keeper.see(up(), &mut log.log);
         keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap();
@@ -802,6 +870,51 @@ apps = ['C:\games\game.exe']
         keeper.system.failures = VecDeque::from([FWP_E_SUBLAYER_NOT_FOUND; 3]);
         assert!(keeper.apply(Mode::Proxy, &mut log.log).is_err());
         assert_eq!(keeper.system.baselines, 0);
+    }
+
+    #[test]
+    fn a_direct_app_gets_its_rules_when_it_turns_up() {
+        let config = config();
+        let mut log = TestLog::new("direct-app");
+        let mut complete = started(&config, false, &mut log);
+        let all = complete.system.inventory().unwrap();
+
+        let mut keeper = started_without(&[GAME, DAEMON], &config, false, &mut log);
+        let before = log.text();
+        assert!(keeper.system.there.persistent < all.persistent);
+        for _ in 0..3 {
+            check(&mut keeper, &mut log).unwrap();
+        }
+        // Still missing: no change and not a word every minute.
+        assert_eq!(keeper.system.baselines, 1);
+        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(log.text(), before);
+
+        keeper.system.absent.remove(Path::new(GAME));
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.baselines, 2);
+        assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.system.there.persistent, all.persistent);
+        assert_eq!(keeper.system.there.boot_time, all.boot_time);
+        assert!(log.text().contains("app game.exe found"));
+        assert!(!log.text().contains(r"C:\games"));
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.baselines, 2);
+    }
+
+    #[test]
+    fn an_app_of_the_client_gets_its_rules_when_it_turns_up() {
+        let config = config();
+        let mut log = TestLog::new("client-app");
+        let mut keeper = started_without(&[DAEMON], &config, false, &mut log);
+        let before = keeper.system.there.dynamic;
+        keeper.system.absent.clear();
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.sessions.len(), 2);
+        assert_eq!(keeper.system.there.dynamic, before + 4);
+        assert_eq!(keeper.system.baselines, 1);
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.sessions.len(), 2);
     }
 
     #[test]

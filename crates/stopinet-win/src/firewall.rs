@@ -2,7 +2,7 @@
 //! Engine and replaces them atomically when the plan changes.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use stopinet_core::policy::SYSTEM_SERVICES_APP;
 use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND};
@@ -15,6 +15,9 @@ use crate::wfp::{AppId, AppIds, Engine, Lifetime, WfpError, unless_gone};
 pub struct ApplyReport {
     /// Number of filters now active.
     pub filters: usize,
+    /// Programs without their filters, because the file was not found. See
+    /// [`app_exists`].
+    pub skipped_apps: Vec<PathBuf>,
     /// Rules or filters that were left out, with the reason.
     pub warnings: Vec<String>,
 }
@@ -79,7 +82,11 @@ impl Firewall {
     /// transaction. On error the previous filters stay in place. Previous
     /// filters that are already gone do not matter.
     pub fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError> {
-        let (apps, mut warnings) = resolve_apps(&plan.filters);
+        let Resolved {
+            apps,
+            skipped,
+            mut warnings,
+        } = resolve_apps(&plan.filters);
         warnings.extend(plan.skipped.iter().map(|s| s.reason.clone()));
 
         let previous = &self.active;
@@ -93,38 +100,73 @@ impl Firewall {
         self.active = added;
         Ok(ApplyReport {
             filters: self.active.len(),
+            skipped_apps: skipped,
             warnings,
         })
     }
 }
 
+/// Whether a program that was skipped can get its filters now.
+///
+/// It is always `false` for a program on a network share: looking for it can
+/// take many seconds when the server does not answer, too long to repeat in
+/// a running service.
+pub fn app_exists(path: &Path) -> bool {
+    !on_a_share(path) && AppId::for_path(path).is_ok()
+}
+
+fn on_a_share(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
+
+/// The executables that filters refer to.
+#[derive(Debug)]
+pub(crate) struct Resolved<T> {
+    /// What was found out about each executable.
+    pub(crate) apps: HashMap<PathBuf, T>,
+    /// Executables that could not be resolved.
+    pub(crate) skipped: Vec<PathBuf>,
+    /// The same for the log, with the reason.
+    pub(crate) warnings: Vec<String>,
+}
+
 /// Looks up the application ids of every executable the filters refer to.
 /// Executables that cannot be resolved, usually because the file does not
 /// exist, are reported and their filters are left out by [`add_filters`].
-pub(crate) fn resolve_apps(filters: &[FilterSpec]) -> (AppIds, Vec<String>) {
+pub(crate) fn resolve_apps(filters: &[FilterSpec]) -> Resolved<AppId> {
     resolve_with(filters, AppId::for_path)
 }
 
 fn resolve_with<T>(
     filters: &[FilterSpec],
     look_up: impl Fn(&Path) -> Result<T, WfpError>,
-) -> (HashMap<PathBuf, T>, Vec<String>) {
+) -> Resolved<T> {
     let paths: BTreeSet<&PathBuf> = filters.iter().filter_map(|f| f.app_path()).collect();
-    let mut apps = HashMap::new();
-    let mut warnings = Vec::new();
+    let mut resolved = Resolved {
+        apps: HashMap::new(),
+        skipped: Vec::new(),
+        warnings: Vec::new(),
+    };
     for path in paths {
         match look_up(path) {
             Ok(id) => {
-                apps.insert(path.clone(), id);
+                resolved.apps.insert(path.clone(), id);
             }
-            Err(error) => warnings.push(format!(
-                "app {} skipped: {error}{}",
-                file_name(path),
-                lost_rules(filters, path)
-            )),
+            Err(error) => {
+                resolved.warnings.push(format!(
+                    "app {} skipped: {error}{}",
+                    file_name(path),
+                    lost_rules(filters, path)
+                ));
+                resolved.skipped.push(path.clone());
+            }
         }
     }
-    (apps, warnings)
+    resolved
 }
 
 /// What stops working without the process of the Windows services. An app of
@@ -161,7 +203,7 @@ pub(crate) fn add_filters(
 }
 
 /// Only the file name, so that messages do not reveal user folders.
-fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -205,14 +247,17 @@ apps = ['C:\Users\someone\game.exe']
 
     #[test]
     fn a_missing_app_is_skipped_without_its_folder() {
-        let (apps, warnings) = resolve_with(&filters(), |path| {
+        let found = resolve_with(&filters(), |path| {
             if path.ends_with("game.exe") {
                 not_found(path)
             } else {
                 Ok(())
             }
         });
-        assert_eq!(apps.len(), 1);
+        assert_eq!(found.apps.len(), 1);
+        let skipped = PathBuf::from(r"C:\Users\someone\game.exe");
+        assert_eq!(found.skipped, [skipped]);
+        let warnings = found.warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].starts_with("app game.exe skipped: "));
         assert!(!warnings[0].contains("someone"), "{warnings:?}");
@@ -220,9 +265,26 @@ apps = ['C:\Users\someone\game.exe']
     }
 
     #[test]
+    fn network_shares_are_told_from_local_disks() {
+        for path in [r"\\server\share\app.exe", r"\\?\UNC\server\share\app.exe"] {
+            assert!(on_a_share(Path::new(path)), "{path}");
+        }
+        for path in [r"C:\games\game.exe", r"\\?\C:\games\game.exe", "game.exe"] {
+            assert!(!on_a_share(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
     fn the_log_says_what_is_missing_without_the_windows_services() {
-        let (apps, warnings) = resolve_with::<()>(&filters(), not_found);
+        let Resolved {
+            apps,
+            skipped,
+            warnings,
+        } = resolve_with::<()>(&filters(), not_found);
         assert!(apps.is_empty());
+        // Two rules need it, but it is one program.
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(skipped.contains(&SYSTEM_SERVICES_APP.into()));
         let system: Vec<_> = warnings
             .iter()
             .filter(|w| w.starts_with("app svchost.exe skipped"))

@@ -2,11 +2,13 @@
 //! Engine keeps across reboots and service crashes, its boot-time copies,
 //! and the removal of everything for uninstall and emergencies.
 
+use std::path::PathBuf;
+
 use stopinet_core::policy::Scope;
 use windows_sys::Win32::Foundation::FWP_E_ALREADY_EXISTS;
 use windows_sys::core::GUID;
 
-use crate::firewall::{add_filters, resolve_apps};
+use crate::firewall::{Resolved, add_filters, resolve_apps};
 use crate::plan::Plan;
 use crate::wfp::{Engine, FilterInfo, Lifetime, WfpError, unless_gone};
 
@@ -17,6 +19,9 @@ pub struct BaselineReport {
     pub persistent: usize,
     /// Boot-time copies now installed.
     pub boot_time: usize,
+    /// Programs without their filters, because the file was not found. See
+    /// [`app_exists`](crate::firewall::app_exists).
+    pub skipped_apps: Vec<PathBuf>,
     /// Rules, filters or copies that were left out, with the reason.
     pub warnings: Vec<String>,
 }
@@ -33,7 +38,11 @@ pub struct BaselineReport {
 /// Fails with `FWP_E_ALREADY_EXISTS` while a trial owns the provider.
 pub fn install_baseline(plan: &Plan) -> Result<BaselineReport, WfpError> {
     let baseline = plan.only(Scope::Persistent);
-    let (apps, mut warnings) = resolve_apps(&baseline.filters);
+    let Resolved {
+        apps,
+        skipped,
+        mut warnings,
+    } = resolve_apps(&baseline.filters);
     warnings.extend(baseline.skipped.iter().map(|s| s.reason.clone()));
 
     let engine = Engine::open_static()?;
@@ -73,6 +82,7 @@ pub fn install_baseline(plan: &Plan) -> Result<BaselineReport, WfpError> {
     Ok(BaselineReport {
         persistent: persistent.len(),
         boot_time,
+        skipped_apps: skipped,
         warnings,
     })
 }

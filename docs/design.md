@@ -237,6 +237,13 @@ every mode and state.
   check that fails is repeated a minute later; the third failure in a row
   ends the service with an error, so that it starts over. Boot-time copies
   that could not be installed do not count as missing.
+- **Programs that are not there yet.** WFP needs the file of a program to
+  build its filter. Programs of the configuration that are not found are
+  skipped, with a note in the log, and with the same check once a minute
+  the service looks for them again and adds their rules when they have
+  turned up. A program on a network share is looked for only when the rules
+  are rebuilt, since a server that does not answer would hold up the
+  service.
 - **Sleep and wake-up.** On `PBT_APMRESUMEAUTOMATIC`, sent on every wake-up
   from sleep or hibernation, "normal internet" ends and the tunnel is
   checked again. The protected modes stay as they were. In the manual tests

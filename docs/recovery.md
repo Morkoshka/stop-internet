@@ -124,12 +124,17 @@ The tunnel daemon of the VPN client (`[client] tunnel_apps`, for Happ
 `happd.exe`) is not at the path in the configuration, so stop-internet
 blocks it. This happens when the client is installed elsewhere or moves
 its files in an update. The service log then has lines like
-`note: app happd.exe skipped`. Correct the path, check that the file is
-there and restart the service:
+`note: app happd.exe skipped`. Check whether the file is there:
 
 ```powershell
 Test-Path 'C:\Program Files\FlyFrogLLC\Happ\happd.exe'
 ```
+
+If the path in the configuration is right and the file was only missing,
+for example during an update of the client, there is nothing to do: the
+service looks for it again once a minute and logs `app happd.exe found`.
+If the client is elsewhere, correct the path and restart the service, see
+[After editing the configuration](#after-editing-the-configuration).
 
 The same goes for `proxy_apps` in proxy mode and for the apps in the
 `direct` list.
