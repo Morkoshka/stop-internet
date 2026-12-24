@@ -29,7 +29,9 @@
     the rules of those states from `stopinet policy`, which reads the
     installed configuration like the service. Each row sent gets a verdict:
     ok when the rules allow it, LEAK when its program is known and not
-    allowed, ? when the program is unknown or only a guess. The last lines
+    allowed, ? when the program is unknown or only a guess. Programs are
+    compared by their full path without the drive, so another program with
+    the name of an allowed one is not taken for it. The last lines
     say "No leaks" or name what leaked. There is no verdict while "normal
     internet" is on, since then everything may go out, nor for -Read.
 
@@ -421,19 +423,45 @@ $probeScript = {
 # Owners of local ports, by "TCP 51234" or "UDP 51234", sampled every second
 # while recording.
 $owners = @{}
-$processNames = @{}
+$processPrograms = @{}
+
+# Program names and paths in any letter case: events write paths in
+# lowercase, processes and the configuration keep the case of the files.
+$ignoreCase = [StringComparer]::OrdinalIgnoreCase
+
+# A program as this script compares it: the full path without the volume.
+# Events write "\device\harddiskvolume3\windows\...", processes and the
+# configuration "C:\Windows\...", and a network share is "\device\mup\..."
+# in the events. Without a path, "System" for example, the text stays as it
+# is, and no rule fits it.
+function ConvertTo-Program([string]$Path) {
+    $Path -replace '/', '\' -replace '^\\(\\\?|\?\?)\\', '' -replace '^\\device\\mup\\', '\\' `
+        -replace '^(\\device\\[^\\]+|[a-z]:)(?=\\)', ''
+}
+
+# What the report shows of it: only the name, since paths can hold the name
+# of the user.
+function Get-ProgramName([string]$Program) {
+    if ($Program.Contains('\')) { [IO.Path]::GetFileNameWithoutExtension($Program) } else { $Program }
+}
 
 function Add-Owner([string]$Protocol, [int]$Port, [int]$ProcessId) {
     if ($ProcessId -le 0) { return }
-    if (-not $processNames.ContainsKey($ProcessId)) {
+    if (-not $processPrograms.ContainsKey($ProcessId)) {
         $process = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-        $processNames[$ProcessId] = if ($process) { $process.ProcessName } else { "pid $ProcessId" }
+        # Windows hides the path of protected processes. Their bare name is
+        # shown, but fits no rule.
+        $path = try { $process.Path } catch { $null }
+        $processPrograms[$ProcessId] =
+            if ($path) { ConvertTo-Program $path }
+            elseif ($process) { $process.ProcessName }
+            else { "pid $ProcessId" }
     }
     $key = "$Protocol $Port"
     if (-not $owners.ContainsKey($key)) {
-        $owners[$key] = New-Object 'System.Collections.Generic.HashSet[string]'
+        $owners[$key] = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
     }
-    [void]$owners[$key].Add($processNames[$ProcessId])
+    [void]$owners[$key].Add($processPrograms[$ProcessId])
 }
 
 function Read-Owners {
@@ -513,13 +541,19 @@ function Get-ConnectionKey([string]$Protocol, [string]$Local, [string]$LocalPort
 # directions. Only connections from the addresses of the physical adapters
 # are read: only they can show up on the wire, while those through the
 # tunnel and over loopback can be tens of thousands. Returns the number of
-# events.
+# events; throws when they cannot be read, which is not the same as none.
 function Read-Connections([datetime]$Since) {
     $sources = @($ownAddresses | Where-Object { $_ } | ForEach-Object { "Data[@Name='SourceAddress']='$_'" })
     if (-not $sources) { return 0 }
     $time = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
     $xpath = "*[System[EventID=5156 and TimeCreated[@SystemTime>='$time']]] and *[EventData[$($sources -join ' or ')]]"
-    $events = @(Get-WinEvent -LogName Security -FilterXPath $xpath -ErrorAction SilentlyContinue)
+    # "No events" is an error of Get-WinEvent too. Its id, unlike its text,
+    # does not depend on the display language.
+    $problems = $null
+    $events = @(Get-WinEvent -LogName Security -FilterXPath $xpath `
+            -ErrorAction SilentlyContinue -ErrorVariable problems)
+    $problems = @($problems | Where-Object { $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*' })
+    if ($problems) { throw $problems[0] }
     if (-not $events) { return 0 }
     # Positions of the fields, by their names in the first event.
     $at = @{}
@@ -530,19 +564,18 @@ function Read-Connections([datetime]$Since) {
     }
     foreach ($name in 'Application', 'Protocol', 'SourceAddress', 'SourcePort', 'DestAddress', 'DestPort') {
         if (-not $at.ContainsKey($name)) {
-            Write-Host "Connection events have no field $name, so programs are only guesses."
-            return 0
+            throw "connection events have no field $name"
         }
     }
     foreach ($event in $events) {
         $values = $event.Properties
         $path = [string]$values[$at.Application].Value
-        $program = if ($path -and $path -ne '-') { [IO.Path]::GetFileNameWithoutExtension($path) } else { '(kernel)' }
+        $program = if ($path -and $path -ne '-') { ConvertTo-Program $path } else { '(kernel)' }
         $key = Get-ConnectionKey (Get-ProtocolName ([string]$values[$at.Protocol].Value)) `
             (ConvertTo-Address ([string]$values[$at.SourceAddress].Value)) ([string]$values[$at.SourcePort].Value) `
             (ConvertTo-Address ([string]$values[$at.DestAddress].Value)) ([string]$values[$at.DestPort].Value)
         if (-not $connections.ContainsKey($key)) {
-            $connections[$key] = New-Object 'System.Collections.Generic.SortedSet[string]'
+            $connections[$key] = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
         }
         [void]$connections[$key].Add($program)
     }
@@ -563,11 +596,11 @@ function Get-FlowPrograms($Flow) {
     $key = Get-ConnectionKey $Flow.Protocol $Flow.Local ([string]$Flow.LocalPort) $Flow.Remote ([string]$Flow.RemotePort)
     $exact = $connections[$key]
     if ($exact) {
-        return [pscustomobject]@{ Exact = $true; Names = @($exact) }
+        return [pscustomobject]@{ Exact = $true; Programs = @($exact) }
     }
-    # The set is unrolled into its names on purpose.
+    # The set is unrolled into its programs on purpose.
     $guess = if ($Flow.LocalPort -ge 0) { $owners['{0} {1}' -f $Flow.Protocol, $Flow.LocalPort] }
-    [pscustomobject]@{ Exact = $false; Names = @($guess) }
+    [pscustomobject]@{ Exact = $false; Programs = @($guess) }
 }
 
 # Adds the programs of the flows to the two sets. The sets are passed as
@@ -576,21 +609,20 @@ function Get-FlowPrograms($Flow) {
 function Add-FlowPrograms($Flows, $Exact, $Guesses) {
     foreach ($flow in $Flows) {
         $found = Get-FlowPrograms $flow
-        foreach ($name in $found.Names) {
-            if (-not $name) { continue }
-            if ($found.Exact) { [void]$Exact.Add($name) } else { [void]$Guesses.Add($name) }
+        foreach ($program in $found.Programs) {
+            if (-not $program) { continue }
+            if ($found.Exact) { [void]$Exact.Add($program) } else { [void]$Guesses.Add($program) }
         }
     }
 }
 
-# Program names in any letter case: events write paths in lowercase,
-# processes keep the case of their files.
-$nameOrder = [StringComparer]::OrdinalIgnoreCase
-
-# Names from connection events plainly, guesses in brackets.
+# Names of the programs, never their paths: those from connection events
+# plainly, guesses in brackets.
 function Format-Programs($Exact, $Guesses) {
-    $names = @($Exact) + @($Guesses | Where-Object { -not $Exact.Contains($_) } | ForEach-Object { "[$_]" })
-    $names -join ', '
+    $names = @($Exact | ForEach-Object { Get-ProgramName $_ } | Sort-Object -Unique)
+    $guessed = @($Guesses | ForEach-Object { Get-ProgramName $_ } | Sort-Object -Unique |
+            Where-Object { $names -notcontains $_ } | ForEach-Object { "[$_]" })
+    ($names + $guessed) -join ', '
 }
 
 # Rows of the report: one per protocol, remote address and port; local
@@ -607,8 +639,8 @@ function Group-Flows($Flows) {
                 Port     = $port
                 Out      = [long]0
                 In       = [long]0
-                Programs = New-Object 'System.Collections.Generic.SortedSet[string]' $nameOrder
-                Guesses  = New-Object 'System.Collections.Generic.SortedSet[string]' $nameOrder
+                Programs = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
+                Guesses  = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
                 # For the verdict, which judges each flow on its own.
                 Flows    = New-Object 'System.Collections.Generic.List[object]'
             }
@@ -633,8 +665,8 @@ function Get-ForeignRows($Flows) {
         Group-Object Local, Protocol, Remote |
         ForEach-Object {
             $first = $_.Group[0]
-            $exact = New-Object 'System.Collections.Generic.SortedSet[string]' $nameOrder
-            $guesses = New-Object 'System.Collections.Generic.SortedSet[string]' $nameOrder
+            $exact = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
+            $guesses = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
             Add-FlowPrograms $_.Group $exact $guesses
             [pscustomobject]@{
                 Source   = Get-IpLabel $first.Local
@@ -689,6 +721,8 @@ function Format-Port([string]$Protocol, [int]$Port) {
 
 # Must match INSTALL_DIR in crates/stopinet-cli/src/manage.rs.
 $installedCli = 'C:\Program Files\stop-internet\stopinet.exe'
+# Must match SYSTEM_DNS_APP in crates/stopinet-core/src/policy.rs.
+$systemDnsApp = ConvertTo-Program 'C:\Windows\System32\svchost.exe'
 
 # The mode and the tunnel of the service, "tunnel/up" or "proxy/down" for
 # example, asked over its named pipe as the tray icon does (the protocol is
@@ -730,16 +764,29 @@ function Format-State([string]$State) {
     }
 }
 
+# Output of the installed `stopinet policy`. It is UTF-8, while the console
+# has a code page of its own, which would garble paths in other alphabets.
+function Read-Policy([string]$Mode, [string]$Tunnel) {
+    $encoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        $output = @(& $installedCli policy --mode $Mode --tunnel $Tunnel 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw "stopinet policy failed: $($output -join ' ')" }
+        $output
+    }
+    finally { [Console]::OutputEncoding = $encoding }
+}
+
 # What the rules of the given states let out through the physical
-# adapters: apps by name, the local network, the DNS queries of Windows,
+# adapters: apps by path, the local network, the DNS queries of Windows,
 # or everything. The rules come from `stopinet policy`, which builds them
 # from the installed configuration as the service does. Session rules for
 # apps are those of the VPN client.
 function Get-Allowed($States) {
     $allowed = [pscustomobject]@{
         All        = $false
-        Apps       = New-Object 'System.Collections.Generic.HashSet[string]' $nameOrder
-        ClientApps = New-Object 'System.Collections.Generic.HashSet[string]' $nameOrder
+        Apps       = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
+        ClientApps = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
         Lan        = $false
         SystemDns  = $false
     }
@@ -747,10 +794,8 @@ function Get-Allowed($States) {
         # Without the service only the persistent rules hold; tunnel-only
         # mode without the tunnel has no others.
         $mode, $tunnel = if ($state -eq 'none') { 'tunnel', 'down' } else { $state -split '/' }
-        $output = @(& $installedCli policy --mode $mode --tunnel $tunnel 2>&1)
-        if ($LASTEXITCODE -ne 0) { throw "stopinet policy failed: $($output -join ' ')" }
         $rules = 0
-        foreach ($line in $output) {
+        foreach ($line in @(Read-Policy $mode $tunnel)) {
             # "  4  permit  session     app C:\Program Files\...\happd.exe"
             if ("$line" -notmatch '^\s*\d+\s+(permit|block)\s+(persistent|session)\s+(.+?)\s*$') { continue }
             $rules++
@@ -760,9 +805,9 @@ function Get-Allowed($States) {
             elseif ($what -like 'local network*') { $allowed.Lan = $true }
             elseif ($what -like 'Windows DNS client*') { $allowed.SystemDns = $true }
             elseif ($what -like 'app *') {
-                $name = [IO.Path]::GetFileNameWithoutExtension($what.Substring(4))
-                [void]$allowed.Apps.Add($name)
-                if ($scope -eq 'session') { [void]$allowed.ClientApps.Add($name) }
+                $program = ConvertTo-Program $what.Substring(4)
+                [void]$allowed.Apps.Add($program)
+                if ($scope -eq 'session') { [void]$allowed.ClientApps.Add($program) }
             }
         }
         if ($rules -eq 0) { throw 'stopinet policy printed no rules that this script can read.' }
@@ -772,10 +817,14 @@ function Get-Allowed($States) {
 
 # Packets of Windows itself that the rules always let out, or that never
 # reach them: ARP and other frames that are not IP, DHCP and DHCPv6, IPv6
-# neighbor discovery and multicast listener reports, IGMP.
-function Test-Infrastructure([string]$Protocol, [string]$Port) {
+# neighbor discovery and multicast listener reports, IGMP. A DHCP server is
+# in the local network or, with some providers, in their shared address
+# space; the same ports at a public address are not DHCP.
+function Test-Infrastructure([string]$Protocol, [string]$Remote, [string]$Port) {
     if ($Protocol -eq 'ARP' -or $Protocol -like 'EtherType*' -or $Protocol -eq 'IGMP') { return $true }
-    if ($Protocol -eq 'UDP') { return @('67', '547') -contains $Port }
+    if ($Protocol -eq 'UDP') {
+        return @('67', '547') -contains $Port -and (Get-IpClass $Remote) -ne 'public'
+    }
     if ($Protocol -eq 'ICMPv6') {
         return @('type 130', 'type 131', 'type 132', 'type 133', 'type 134', 'type 135',
             'type 136', 'type 137', 'type 143') -contains $Port
@@ -788,16 +837,16 @@ function Test-Infrastructure([string]$Protocol, [string]$Port) {
 # the program is unknown or only a guess, and not allowed.
 function Get-FlowVerdict($Flow, $Allowed) {
     $port = Format-Port $Flow.Protocol $Flow.RemotePort
-    if (Test-Infrastructure $Flow.Protocol $port) { return 'ok' }
+    if (Test-Infrastructure $Flow.Protocol $Flow.Remote $port) { return 'ok' }
     # The rule for the local network leaves out DNS.
     if ($Allowed.Lan -and $port -ne '53' -and -not (Test-Internet $Flow.Remote)) { return 'ok' }
     $found = Get-FlowPrograms $Flow
-    $names = @($found.Names | Where-Object { $_ })
+    $programs = @($found.Programs | Where-Object { $_ })
     $dns = $port -eq '53' -and @('UDP', 'TCP') -contains $Flow.Protocol
-    $fitting = @($names | Where-Object {
-            $Allowed.Apps.Contains($_) -or ($Allowed.SystemDns -and $dns -and $_ -eq 'svchost')
+    $fitting = @($programs | Where-Object {
+            $Allowed.Apps.Contains($_) -or ($Allowed.SystemDns -and $dns -and $_ -eq $systemDnsApp)
         })
-    if ($names.Count -gt 0 -and $fitting.Count -eq $names.Count) { return 'ok' }
+    if ($programs.Count -gt 0 -and $fitting.Count -eq $programs.Count) { return 'ok' }
     if ($found.Exact) { 'LEAK' } else { '?' }
 }
 
@@ -806,6 +855,21 @@ function Get-GroupVerdict($Group, $Allowed) {
     $verdicts = @($Group.Flows | Where-Object { $_.Direction -eq 'out' } |
             ForEach-Object { Get-FlowVerdict $_ $Allowed })
     if ($verdicts -contains 'LEAK') { 'LEAK' } elseif ($verdicts -contains '?') { '?' } else { 'ok' }
+}
+
+# Names of programs in the groups that a program of the rules has too,
+# while the file is another one. The report shows no paths, so it has to say
+# why a familiar name does not fit.
+function Get-Namesakes($Groups, $Allowed) {
+    $allowedPrograms = @($Allowed.Apps)
+    if ($Allowed.SystemDns) { $allowedPrograms += $systemDnsApp }
+    $allowedNames = @($allowedPrograms | ForEach-Object { Get-ProgramName $_ })
+    foreach ($group in $Groups) {
+        @($group.Programs) + @($group.Guesses) |
+            Where-Object { $_ -and $_.Contains('\') -and $allowedPrograms -notcontains $_ } |
+            ForEach-Object { Get-ProgramName $_ } |
+            Where-Object { $allowedNames -contains $_ }
+    }
 }
 
 # The states of the service seen while recording, "tunnel/up" and so on.
@@ -885,9 +949,11 @@ try {
         }
         Add-OwnAddresses
         $eventCount = 0
+        $eventProblem = $null
         if (-not $NoAudit) {
             Write-Host 'Reading connection events...'
-            $eventCount = Read-Connections $since
+            try { $eventCount = Read-Connections $since }
+            catch { $eventProblem = $_.Exception.Message }
         }
     }
     Add-OwnAddresses
@@ -949,6 +1015,9 @@ try {
     }
     if ($Read -or $NoAudit) {
         'No connection events: names in [brackets] only owned the local port at some time.'
+    } elseif ($eventProblem) {
+        "WARNING: the connection events could not be read: $eventProblem"
+        'The programs are only guesses: names in [brackets] owned the local port at some time.'
     } else {
         "Programs from $eventCount connection events; names in [brackets] only owned the local port at some time."
     }
@@ -1058,11 +1127,23 @@ try {
         if ($unsure -and $NoAudit) {
             'Without -NoAudit the programs would be exact.'
         }
+        if ($eventProblem) {
+            'The connection events could not be read, so no program here is certain.'
+        }
+
+        $namesakes = @(Get-Namesakes @(@($leaks) + @($unsure) | ForEach-Object { $_.Group }) $allowed |
+                Sort-Object -Unique)
+        if ($namesakes) {
+            ''
+            "Note, the name of an allowed program, but another file: $($namesakes -join ', ')."
+            'The program is no longer where the configuration says, or this is a namesake.'
+        }
 
         $clientDns = @($rows |
                 Where-Object { $_.Verdict -eq 'ok' -and $_.Port -eq '53' } |
                 ForEach-Object { @($_.Group.Programs) } |
                 Where-Object { $allowed.ClientApps.Contains($_) } |
+                ForEach-Object { Get-ProgramName $_ } |
                 Sort-Object -Unique)
         if ($clientDns) {
             ''
