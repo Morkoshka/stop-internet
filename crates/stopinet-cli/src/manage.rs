@@ -462,13 +462,14 @@ pub fn panic() -> Result<(), String> {
     let service = find_service();
     let mut tries = 1;
     let (stopped, removed) = loop {
-        let mut stopped = match &service {
+        let off = match &service {
             Ok(Some(service)) => switch_off_for_good(service),
-            Ok(None) => Ok(()),
+            Ok(None) => Ok(false),
             Err(error) => Err(error.clone()),
+        };
+        if let Err(error) = &off {
+            println!("{error}");
         }
-        .inspect_err(|error| println!("{error}"))
-        .is_ok();
         // The session filters of the service go away only with its session.
         // Remove the others even if it could not be stopped: that opens the
         // network at least until the service notices.
@@ -478,9 +479,12 @@ pub fn panic() -> Result<(), String> {
         }
 
         // After a crash Windows may have started the service in the moment
-        // between the look at its state and the mark.
-        let is_back = match &service {
-            Ok(Some(service)) => stopped && !stays_stopped(service),
+        // between the look at its state and the mark. Even if it has crashed
+        // again since, it has removed the mark.
+        let is_back = match (&service, &off) {
+            (Ok(Some(service)), Ok(marked)) => {
+                !stays_stopped(service) || (*marked && matches!(panic_mark::is_left(), Ok(false)))
+            }
             _ => false,
         };
         if is_back && tries < PANIC_TRIES {
@@ -489,8 +493,8 @@ pub fn panic() -> Result<(), String> {
         }
         if is_back {
             println!("the service starts again and again");
-            stopped = false;
         }
+        let stopped = off.is_ok() && !is_back;
         if !stopped {
             // The service goes on protecting, so a later crash is one like
             // any other.
@@ -499,32 +503,37 @@ pub fn panic() -> Result<(), String> {
         break (stopped, removed);
     };
 
-    let explained = |error: String| match &service {
-        Ok(Some(_)) if stopped => format!(
-            "{error}\nThe service is stopped, and what is left may still block the internet. \
-             Run `stopinet panic` again. If that does not help, `Start-Service {SERVICE_NAME}` \
-             brings back the internet through the tunnel."
-        ),
-        _ => error,
-    };
-    let report = removed.map_err(explained)?;
     if !stopped {
+        let problem = match removed {
+            // Most likely administrator rights are missing for both.
+            Err(error) if service.is_err() => return Err(error),
+            Err(error) => format!("the service could not be stopped\n{error}"),
+            Ok(report) if report.is_complete() => "the service could not be stopped".into(),
+            Ok(report) => failures(
+                "the service could not be stopped, its session filters stay",
+                &report,
+            ),
+        };
         return Err(format!(
-            "{}\nIf it runs, it puts the filters back within a minute. To switch it off, run \
-             `Set-Service {SERVICE_NAME} -StartupType Disabled`, restart Windows and run \
-             `stopinet panic` again.",
-            if report.is_complete() {
-                "the service could not be stopped".into()
-            } else {
-                failures(
-                    "the service could not be stopped, its session filters stay",
-                    &report,
-                )
-            }
+            "{problem}\nIf it runs, it puts the filters back within a minute. To switch it off, \
+             run `Set-Service {SERVICE_NAME} -StartupType Disabled`, restart Windows and run \
+             `stopinet panic` again."
         ));
     }
-    if !report.is_complete() {
-        return Err(explained(failures("some objects are left", &report)));
+    let problem = match removed {
+        Ok(report) if report.is_complete() => None,
+        Ok(report) => Some(failures("some objects are left", &report)),
+        Err(error) => Some(error),
+    };
+    if let Some(problem) = problem {
+        if matches!(service, Ok(None)) {
+            return Err(problem);
+        }
+        return Err(format!(
+            "{problem}\nThe service is stopped, and what is left may still block the internet. \
+             Run `stopinet panic` again. If that does not help, `Start-Service {SERVICE_NAME}` \
+             brings back the internet through the tunnel."
+        ));
     }
     println!(
         "Protection is off. It returns when the service starts again: after a restart \
@@ -535,28 +544,33 @@ pub fn panic() -> Result<(), String> {
 }
 
 /// Stops the service and keeps Windows from starting it again after a crash.
-fn switch_off_for_good(service: &Service) -> Result<(), String> {
+/// Returns whether the mark for that is there.
+fn switch_off_for_good(service: &Service) -> Result<bool, String> {
     let ended = switch_off(service)?;
     // Only now, so that a service that goes on running does not find a mark
     // after a crash. And at once: Windows starts it again in seconds if it
     // has just crashed or if its process was ended.
-    leave_mark();
+    let marked = leave_mark();
     if ended {
         wait_for_session_filters();
     }
-    Ok(())
+    Ok(marked)
 }
 
 /// Tells a service that has been stopped to stay off if Windows restarts it
 /// after a crash. If that fails, `panic` still works, apart from a crash
 /// moments ago.
-fn leave_mark() {
-    if let Err(error) = panic_mark::leave() {
-        println!(
-            "cannot tell the service to stay off after a crash ({error}). If it crashed just \
-             now, Windows starts it again within a minute, and protection returns: then run \
-             this again"
-        );
+fn leave_mark() -> bool {
+    match panic_mark::leave() {
+        Ok(()) => true,
+        Err(error) => {
+            println!(
+                "cannot tell the service to stay off after a crash ({error}). If it crashed \
+                 just now, Windows starts it again within a minute, and protection returns: \
+                 then run this again"
+            );
+            false
+        }
     }
 }
 

@@ -306,11 +306,11 @@ every mode and state.
   error and without filters, so that Windows does not start it again. Any
   other start, and one whose reason or mark cannot be read, removes the mark
   and protects as usual. If the restart came just before the mark, `panic`
-  sees that the service runs again and repeats itself, up to three times. If
-  the service cannot be stopped, `panic` removes the mark: a service that
-  goes on protecting must not stay off after a crash. The mark is a volatile
-  registry key in `HKLM\SOFTWARE`: only administrators can write there, and
-  it does not survive a restart of Windows.
+  sees that the service was there again and starts over, with three tries at
+  most. If the service cannot be stopped, `panic` removes the mark: a service
+  that goes on protecting must not stay off after a crash. The mark is a
+  volatile registry key in `HKLM\SOFTWARE`: only administrators can write
+  there, and it does not survive a restart of Windows.
 - **`panic` and a service that does not stop.** `panic` waits up to 30
   seconds for a service that is just starting, since it takes no requests
   before it runs, and then 30 more for it to stop. After that it ends the
