@@ -43,6 +43,9 @@ It does not protect against:
 - routing decisions of the VPN client itself. What the client sends directly
   (direct rules, excluded apps, "proxy only selected apps") goes directly, by
   design. stop-internet guarantees only that nothing bypasses the client;
+- guests of Hyper-V: WSL2, containers, virtual machines, Windows Sandbox.
+  The filters of the host do not see their traffic, see
+  [Mapping to WFP](#mapping-to-wfp);
 - software running as administrator: it can stop the service or remove the
   filters. Stopping is still fail-closed, removal is not;
 - anything inside the tunnel, which is the job of the VPN.
@@ -88,7 +91,7 @@ update checks of Happ.
 | Mode | Applications | VPN client on the physical adapter | Tray icon |
 |---|---|---|---|
 | Tunnel only (default) | through the tunnel | tunnel daemon, only while the tunnel is up | green / red |
-| Proxy | through the tunnel or the client's local proxy | tunnel daemon while the tunnel is up; proxy core and DNS queries of the system resolver always | green |
+| Proxy | through the tunnel or the client's local proxy | tunnel daemon while the tunnel is up; proxy core always; DNS queries of the system resolver while the tunnel is down | green |
 | Normal internet | anything | anything | grey |
 
 In every protected mode, applications from the `direct` list may use the
@@ -157,9 +160,18 @@ every mode and state.
   sublayers. Allow rules of Windows Firewall or other software cannot open
   holes in the baseline.
 - Layers: `ALE_AUTH_CONNECT` and `ALE_AUTH_RECV_ACCEPT` for IPv4 and IPv6.
-  Forwarded traffic (hotspot, Hyper-V NAT) is blocked by "block everything".
+  "Block everything" is on `IPFORWARD` as well, so traffic that the network
+  stack of the host forwards, for example from a mobile hotspot, is blocked
+  in the protected modes.
   Rule 2 alone is on `OUTBOUND_IPPACKET`, which sees every packet, see
   [Decisions](#decisions).
+- Guests of Hyper-V are not covered: WSL2, containers, virtual machines and
+  Windows Sandbox. Their packets go through a virtual switch, where the
+  filters of the host do not see them. While the tunnel is up, a guest
+  behind the NAT of Hyper-V follows the routes of the host into the tunnel.
+  Without the tunnel its traffic goes out past the block. A guest bridged to
+  the network by an external switch is past the tunnel at any time.
+  stop-internet has no rules for guests.
 - Conditions:
 
 | Matcher | WFP condition |
@@ -308,8 +320,11 @@ administrator rights:
   line with the system proxy of the user. While the manual proxy or the
   proxy script of Windows points to a loopback address, the VPN client runs
   in system proxy mode and the tray asks for proxy mode; otherwise it asks
-  for "tunnel only". Leaving the proxy on after a crash of the client is
-  safe: nothing listens on it, and the rest of the traffic stays blocked.
+  for "tunnel only". If the client crashes and leaves the proxy on, nothing
+  listens on it, and the traffic of the programs stays blocked. But the mode
+  stays "proxy", and there, while the tunnel is down, the Windows DNS client
+  may send queries (rule 6): the router and the provider see the names
+  programs look up. This is accepted, see [Modes](#modes).
   - The settings are read with `WinHttpGetIEProxyConfigForCurrentUser`,
     which returns the proxy and the script only while they are turned on,
     whenever something under
@@ -377,9 +392,10 @@ Limits:
   The path changes from "through the VPN daemon" to "directly", so the source
   port seen by the server changes. TCP connections are reset; UDP sessions
   often recover. stop-internet adds no break of its own.
-- While the tunnel is down, the system DNS resolver stays blocked, otherwise
-  the domains of all applications would leak. Excluded apps can keep existing
-  connections but cannot resolve new names until the tunnel returns.
+- In tunnel-only mode the system DNS resolver stays blocked while the tunnel
+  is down, otherwise the domains of all applications would leak. Excluded
+  apps can keep existing connections but cannot resolve new names until the
+  tunnel returns. In proxy mode it is open then, see [Modes](#modes).
 - A game may depend on its platform client (for example Steam) for its
   session. Such a client has to be in the `direct` list too.
 - While Happ is connected, it carries excluded apps through `happd.exe` and

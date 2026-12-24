@@ -53,7 +53,8 @@ exactly when they are needed.
   exclusions keep working. Apps excluded from the tunnel, a game for
   example, keep working when it drops.
 - **No leaks on the side.** DNS to the router, IPv6 and Teredo outside the
-  tunnel are blocked.
+  tunnel are blocked. Only proxy mode without a tunnel leaves the DNS of
+  Windows open.
 - **Tray icon.** Shows the state at a glance and switches modes. It follows
   the VPN client by itself: proxy mode while the client runs as the system
   proxy, tunnel-only mode otherwise.
@@ -109,7 +110,9 @@ A sublayer of its own with the highest weight means no allow rule of
 Windows Firewall or other software can open a hole.
 
 The [design document](docs/design.md) has the threat model, the rule table,
-the WFP mapping and the reasons behind each decision.
+the WFP mapping and the reasons behind each decision. It also says what is
+not covered: WSL2, containers and virtual machines of Hyper-V, for example,
+can get past the block.
 
 ## Getting started
 
