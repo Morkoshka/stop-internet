@@ -542,9 +542,10 @@ Limits:
   permissions, and such a program keeps this right until it ends. So if
   anything belonged to another account, `install` also asks to restart Windows
   and to install the configuration again from a file of your own. Setup shows
-  these warnings only in its log, unless `install` fails. If the folder is
-  missing when the service starts, the service creates it with the same
-  permissions from the first moment, or goes on without a log.
+  these warnings in a message at the end, a silent installation only in its
+  log. If the folder is missing when the service starts, the service creates
+  it with the same permissions from the first moment, or goes on without a
+  log.
 - The service log, `%ProgramData%\stop-internet\service.log`, records events
   (start, stop, mode changes, tunnel up and down, errors), never remote
   addresses. Over 1 MiB it starts over and keeps one previous file.

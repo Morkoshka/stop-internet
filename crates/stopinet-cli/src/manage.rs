@@ -230,6 +230,8 @@ fn prepare(
     create_admin_folder(Path::new(DATA_DIR))
         .map_err(|e| format!("cannot create {DATA_DIR}: {e}"))?;
     let foreign = take_data_folder()?;
+    // Setup shows lines that begin with "warning: " and explains them with a
+    // text of its own, which is about this folder.
     if !foreign.is_empty() {
         println!(
             "warning: until now {DATA_DIR} or something in it did not belong to \

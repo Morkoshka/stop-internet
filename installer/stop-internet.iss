@@ -145,6 +145,8 @@ en.NoHappStop=Installation cancelled: Happ was not found. Install Happ first, or
 ru.NoHappStop=Установка отменена: Happ не найден. Сначала установите Happ или передайте свою конфигурацию параметром /CONFIG=<файл>.
 en.InstallFailed=stopinet install did not finish:%n%n%1%n%nIf the internet is blocked now, run "%2" panic in an elevated terminal.
 ru.InstallFailed=stopinet install не завершился:%n%n%1%n%nЕсли интернет сейчас заблокирован, выполните "%2" panic в терминале администратора.
+en.InstallWarning=stop-internet is installed and running.%n%nBut until this installation another program could change its settings, and it may keep this access until it ends. To rule that out, restart Windows and run this setup again with your own configuration: /CONFIG=<file>.%n%nWhat stopinet install printed:%n%n%1
+ru.InstallWarning=stop-internet установлен и работает.%n%nНо до этой установки его настройки могла менять другая программа, и этот доступ может остаться у неё, пока она не завершится. Чтобы исключить это, перезагрузите Windows и запустите установщик ещё раз со своей конфигурацией: /CONFIG=<файл>.%n%nЧто напечатал stopinet install:%n%n%1
 en.UninstallFailed=stopinet uninstall did not finish, so the uninstallation stopped:%n%n%1%n%nRun it again, or see the recovery guide in %2.
 ru.UninstallFailed=stopinet uninstall не завершился, поэтому удаление остановлено:%n%n%1%n%nЗапустите его ещё раз или откройте инструкцию по восстановлению: %2.
 en.DeleteData=Delete the configuration and the service log in %1 too?
@@ -157,6 +159,8 @@ const
 var
   { From /CONFIG, as a full path, or empty. }
   GivenConfig: String;
+  { What stopinet.exe warned of, or empty. }
+  Warnings: String;
 
 function InitializeSetup(): Boolean;
 begin
@@ -213,6 +217,7 @@ var
   Printed: String;
 begin
   Log('Running ' + FileName + ' ' + Params);
+  Warnings := '';
   try
     { Console programs always run hidden. }
     if not ExecAndCaptureOutput(FileName, Params, '', SW_SHOWNORMAL, ewWaitUntilTerminated,
@@ -229,7 +234,12 @@ begin
   end;
   Printed := '';
   for I := 0 to GetArrayLength(Captured.StdOut) - 1 do
+  begin
     Printed := Printed + Captured.StdOut[I] + #13#10;
+    if Pos('warning: ', Captured.StdOut[I]) = 1 then
+      Warnings := Warnings + Captured.StdOut[I] + #13#10#13#10;
+  end;
+  Warnings := Trim(Warnings);
   for I := 0 to GetArrayLength(Captured.StdErr) - 1 do
     Printed := Printed + Captured.StdErr[I] + #13#10;
   Printed := Trim(Printed);
@@ -272,6 +282,15 @@ begin
   Failure := RunTool(ExpandConstant('{tmp}\stopinet.exe'), Params);
   if Failure <> '' then
     Result := FmtMessage(CustomMessage('InstallFailed'), [Failure, '{#InstallDir}\stopinet.exe']);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  { stopinet install only warns of a data folder that others could change,
+    and that is what the message explains. A silent installation has nobody
+    to read it: there the log has to do. }
+  if (CurStep = ssPostInstall) and (Warnings <> '') and not WizardSilent() then
+    SuppressibleMsgBox(FmtMessage(CustomMessage('InstallWarning'), [Warnings]), mbError, MB_OK, IDOK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
