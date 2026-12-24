@@ -26,7 +26,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, GetDC, HBITMAP, ReleaseDC,
+    DeleteObject, GetDC, HBITMAP, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
@@ -34,8 +34,8 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
-    SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA, NIF_ICON, NIF_MESSAGE,
@@ -46,14 +46,15 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, HICON, HMENU, ICONINFO, IDYES, InsertMenuItemW, MB_DEFBUTTON2, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MENUITEMINFOW, MESSAGEBOX_RESULT,
-    MESSAGEBOX_STYLE, MFS_CHECKED, MFS_DISABLED, MFT_RADIOCHECK, MFT_SEPARATOR, MIIM_FTYPE,
-    MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TPM_RIGHTBUTTON, TPM_VERTICAL, TPMPARAMS, TrackPopupMenuEx, TranslateMessage, WM_APP,
-    WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    GetMessageW, HICON, HMENU, ICONINFO, IDYES, InsertMenuItemW, KillTimer, MB_DEFBUTTON2,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MENUITEMINFOW,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MFS_CHECKED, MFS_DISABLED, MFT_RADIOCHECK, MFT_SEPARATOR,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, MSGFLT_ALLOW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+    SW_SHOWNORMAL, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_VERTICAL, TPMPARAMS, TrackPopupMenuEx, TranslateMessage,
+    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NULL, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::lang::Lang;
@@ -68,6 +69,9 @@ const WM_REFRESH: u32 = WM_APP + 2;
 /// `NIN_SELECT | NINF_KEY`: the icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const ICON_ID: u32 = 1;
+/// Timer that runs only while the shell has not taken the icon.
+const RETRY_TIMER: usize = 1;
+const RETRY_MILLISECONDS: u32 = 1000;
 
 /// Message that Explorer broadcasts when it has created the taskbar anew,
 /// for example after a crash; the icon has to be added again.
@@ -77,7 +81,13 @@ type Handler = Rc<dyn Fn(Action, Notifier)>;
 
 struct App {
     window: HWND,
-    icons: Icons,
+    /// Icons for the current scale of the screen.
+    icons: Rc<Icons>,
+    /// The icons that the shell took last. After a change of the scale they
+    /// stay alive until it has taken a new one.
+    on_shell: Option<Rc<Icons>>,
+    /// The shell confirmed the icon and the version of its messages.
+    placed: bool,
     latest: Arc<Mutex<View>>,
     /// What the icon shows now.
     shown: View,
@@ -147,10 +157,7 @@ pub fn run(
     );
     let window = create_window()?;
     theme::follow_system(window);
-    // SAFETY: `window` is ours. The icon gets the size for the DPI of the
-    // monitor of the window, the primary one.
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(window)) }.max(16);
-    let icons = Icons::create(size)?;
+    let icons = Rc::new(Icons::create(icon_size(window))?);
     let notifier = Notifier(window as usize);
 
     let shown = latest
@@ -161,15 +168,17 @@ pub fn run(
         *app.borrow_mut() = Some(App {
             window,
             icons,
+            on_shell: None,
+            placed: false,
             latest,
             shown,
             follow,
             handler: Rc::new(handler),
         });
     });
-    // At sign-in the taskbar may not exist yet; then TaskbarCreated adds
-    // the icon later.
-    set_icon(NIM_ADD);
+    // At sign-in the taskbar may not exist yet or may be busy; then the
+    // timer or TaskbarCreated adds the icon later.
+    show_icon();
     start(notifier);
 
     // SAFETY: `MSG` is plain data.
@@ -265,8 +274,18 @@ unsafe extern "system" fn window_proc(
         }
         WM_REFRESH => {
             if with_app(App::take_latest) == Some(true) {
-                set_icon(NIM_MODIFY);
+                show_icon();
             }
+            0
+        }
+        WM_TIMER if wparam == RETRY_TIMER => {
+            show_icon();
+            0
+        }
+        // The scale of the screen may be another one now, and with it the
+        // size of the icon.
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            show_icon();
             0
         }
         WM_SETTINGCHANGE => {
@@ -278,13 +297,16 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_DESTROY => {
-            set_icon(NIM_DELETE);
+            remove_icon();
             // SAFETY: no preconditions.
             unsafe { PostQuitMessage(0) };
             0
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            set_icon(NIM_ADD);
+            // Windows also sends this when the scale of the primary monitor
+            // has changed; the icon may still be there then.
+            with_app(|app| app.placed = false);
+            show_icon();
             0
         }
         // SAFETY: the arguments are those of this call.
@@ -326,6 +348,18 @@ impl App {
         changed
     }
 
+    /// Draws the icons again if the scale of the screen has changed. If that
+    /// fails, the old ones stay: a blurred icon is better than none.
+    fn fit_icons(&mut self) {
+        let size = icon_size(self.window);
+        if size == self.icons.size {
+            return;
+        }
+        if let Ok(icons) = Icons::create(size) {
+            self.icons = Rc::new(icons);
+        }
+    }
+
     /// What the notification area needs to know about the icon.
     fn icon_data(&self, command: u32) -> NOTIFYICONDATAW {
         // SAFETY: `NOTIFYICONDATAW` is plain data.
@@ -345,19 +379,88 @@ impl App {
     }
 }
 
-/// Adds, updates or removes the icon in the notification area. The state of
-/// the window is not borrowed during the call: the shell may send messages
-/// to the window while it handles it.
-fn set_icon(command: u32) {
-    let Some(mut data) = with_app(|app| app.icon_data(command)) else {
+/// Brings the icon in the notification area up to date, in the size for the
+/// current scale of the screen, and adds it if it is not there. While the
+/// shell does not take it, a timer tries again every second.
+///
+/// The state of the window is not borrowed during the calls to the shell: it
+/// may send messages to the window while it handles them.
+fn show_icon() {
+    let Some((window, mut data, icons, placed)) = with_app(|app| {
+        app.fit_icons();
+        (
+            app.window,
+            app.icon_data(NIM_MODIFY),
+            Rc::clone(&app.icons),
+            app.placed,
+        )
+    }) else {
         return;
     };
-    // SAFETY: `data` describes the icon of this window.
-    unsafe { Shell_NotifyIconW(command, &data) };
-    if command == NIM_ADD {
-        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        // SAFETY: as above.
-        unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
+    let placed = place_icon(placed, |command| {
+        if command == NIM_SETVERSION {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        }
+        // SAFETY: `data` describes the icon of this window; `icons` keeps
+        // its handle alive during the call.
+        unsafe { Shell_NotifyIconW(command, &data) != 0 }
+    });
+    let done = with_app(|app| {
+        app.placed = placed;
+        // A message handled during the calls may have changed the size.
+        let current = Rc::ptr_eq(&app.icons, &icons);
+        if placed {
+            app.on_shell = Some(icons);
+        }
+        placed && current
+    });
+    // SAFETY: `window` is ours. Without a function the timer posts WM_TIMER
+    // to it; stopping a timer that does not run fails harmlessly.
+    unsafe {
+        if done == Some(true) {
+            KillTimer(window, RETRY_TIMER);
+        } else {
+            SetTimer(window, RETRY_TIMER, RETRY_MILLISECONDS, None);
+        }
+    }
+}
+
+/// Updates the icon or adds it, with `shell` as `Shell_NotifyIconW`.
+/// `placed` says whether the shell has confirmed the icon before; returns
+/// whether it has now.
+fn place_icon(placed: bool, mut shell: impl FnMut(u32) -> bool) -> bool {
+    // The update comes first even for an icon that was never confirmed: at
+    // sign-in a busy shell can add it and still report a timeout, and
+    // adding it once more would fail from then on.
+    let updated = shell(NIM_MODIFY);
+    if updated && placed {
+        return true;
+    }
+    // Without the version the icon sends its messages in the old form, and
+    // the menu does not open.
+    (updated || shell(NIM_ADD)) && shell(NIM_SETVERSION)
+}
+
+fn remove_icon() {
+    if let Some(data) = with_app(|app| app.icon_data(NIM_DELETE)) {
+        // SAFETY: `data` names the icon of this window.
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+    }
+}
+
+/// Size of the icon for the current scale of the primary monitor, whose
+/// taskbar holds the notification area. The monitor is asked, not `window`:
+/// that one is never shown and may keep the scale it was created with.
+fn icon_size(window: HWND) -> i32 {
+    let (mut dpi, mut vertical) = (0, 0);
+    // SAFETY: the out pointers are valid; with this flag there is always a
+    // monitor. `window` is ours.
+    unsafe {
+        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if GetDpiForMonitor(primary, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical) != 0 {
+            dpi = GetDpiForWindow(window);
+        }
+        GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16)
     }
 }
 
@@ -564,21 +667,23 @@ impl Drop for Menu {
     }
 }
 
-/// The three icons, made once.
-struct Icons([HICON; 3]);
+/// The three icons in one size.
+struct Icons {
+    size: i32,
+    handles: [HICON; 3],
+}
 
 impl Icons {
     fn create(size: i32) -> Result<Self, Win32Error> {
         let make = |color| make_icon(size, &stopinet_icon::draw(size as u32, color));
-        Ok(Self([
-            make(Color::Green)?,
-            make(Color::Red)?,
-            make(Color::Grey)?,
-        ]))
+        Ok(Self {
+            size,
+            handles: [make(Color::Green)?, make(Color::Red)?, make(Color::Grey)?],
+        })
     }
 
     fn get(&self, color: Color) -> HICON {
-        self.0[match color {
+        self.handles[match color {
             Color::Green => 0,
             Color::Red => 1,
             Color::Grey => 2,
@@ -588,7 +693,7 @@ impl Icons {
 
 impl Drop for Icons {
     fn drop(&mut self) {
-        for icon in self.0 {
+        for icon in self.handles {
             // SAFETY: each icon came from `CreateIconIndirect` and is
             // destroyed once.
             unsafe { DestroyIcon(icon) };
@@ -784,8 +889,51 @@ mod tests {
     fn icons_can_be_made_in_common_sizes() {
         for size in [16, 20, 24, 32] {
             let icons = Icons::create(size).unwrap();
-            assert!(icons.0.iter().all(|icon| !icon.is_null()));
+            assert!(icons.handles.iter().all(|icon| !icon.is_null()));
         }
+    }
+
+    /// Runs `place_icon` against a shell that answers `answers` in turn;
+    /// returns the commands it got and the result.
+    fn place(placed: bool, answers: &[bool]) -> (Vec<u32>, bool) {
+        let mut commands = Vec::new();
+        let result = place_icon(placed, |command| {
+            commands.push(command);
+            answers[commands.len() - 1]
+        });
+        assert_eq!(commands.len(), answers.len());
+        (commands, result)
+    }
+
+    #[test]
+    fn a_placed_icon_is_only_updated() {
+        assert_eq!(place(true, &[true]), (vec![NIM_MODIFY], true));
+    }
+
+    #[test]
+    fn a_missing_icon_is_added() {
+        // The first time and after a restart of Explorer.
+        let commands = vec![NIM_MODIFY, NIM_ADD, NIM_SETVERSION];
+        for placed in [false, true] {
+            assert_eq!(
+                place(placed, &[false, true, true]),
+                (commands.clone(), true)
+            );
+        }
+    }
+
+    #[test]
+    fn an_icon_is_not_lost_when_the_shell_does_not_answer() {
+        // No taskbar yet, or a timeout.
+        assert_eq!(
+            place(false, &[false, false]),
+            (vec![NIM_MODIFY, NIM_ADD], false)
+        );
+        // The shell had added the icon in spite of the timeout.
+        let commands = vec![NIM_MODIFY, NIM_SETVERSION];
+        assert_eq!(place(false, &[true, true]), (commands.clone(), true));
+        // Without the version the menu would not open: not done yet.
+        assert_eq!(place(false, &[true, false]), (commands, false));
     }
 
     #[test]
