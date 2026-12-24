@@ -129,10 +129,21 @@ can get past the block.
    gh attestation verify .\stop-internet-<version>-setup.exe --repo Morkoshka/stop-internet
    ```
 
+   Releases after 0.1.1 are immutable: nobody can replace their files once
+   they are published. Two more commands check that the release is immutable
+   and that the file belongs to it:
+
+   ```powershell
+   gh release verify v<version> --repo Morkoshka/stop-internet
+   gh release verify-asset v<version> .\stop-internet-<version>-setup.exe --repo Morkoshka/stop-internet
+   ```
+
 3. Run it. As it is not signed, SmartScreen may say "Windows protected your
-   PC" (More info, Run anyway), and UAC shows "Unknown publisher". Without
-   a configuration of its own it installs the example for Happ. For another
-   VPN client, fill in a copy of
+   PC" (More info, Run anyway), and UAC shows "Unknown publisher". Smart App
+   Control of Windows 11, if it is on, may block it too, and it has no "Run
+   anyway" and no exceptions for single programs. Without a configuration of
+   its own it installs the example for Happ. For another VPN client, fill in
+   a copy of
    [`config/stopinet.example.toml`](config/stopinet.example.toml) first and
    pass it with `/CONFIG="<full path>"`. What the installer does is
    described under step 4 below.
@@ -140,9 +151,11 @@ can get past the block.
 ### Build from source
 
 **Requirements:** Windows 10 or 11 on x64, [Rust](https://rustup.rs) with
-the MSVC toolchain, [Inno Setup](https://jrsoftware.org/isinfo.php) 6.4 or
-later for the installer, an elevated PowerShell for everything that
-installs.
+the MSVC toolchain (rustup downloads the version named in
+`rust-toolchain.toml` by itself),
+[Inno Setup](https://jrsoftware.org/isinfo.php) 6.4 or later for the
+installer (the build script finds version 7 too, but the releases are built
+with 6), an elevated PowerShell for everything that installs.
 
 1. Build and run the tests:
 
@@ -255,6 +268,7 @@ mode back to the one that fits the system proxy.
 | `tools/diag.ps1` | read-only, anonymized network diagnostics |
 | `tools/blocked.ps1` | anonymized report of blocked connections (turns on auditing while it runs) |
 | `tools/leaks.ps1` | anonymized report of what left through the physical adapter (runs a pktmon capture and audits permitted connections while it runs) |
+| `tools/remove-filters.ps1` | stops the service and removes the filters when the programs do not start; the installer puts it next to them |
 | `tools/release-notes.ps1` | text of a GitHub release, from `CHANGELOG.md` and `CHANGELOG.ru.md` |
 
 </details>

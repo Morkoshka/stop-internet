@@ -443,9 +443,10 @@ Limits:
 
 `installer/stop-internet.iss` builds `stop-internet-<version>-setup.exe`
 with Inno Setup 6.4 or later; `tools/build-installer.ps1` builds the
-programs and passes the version from `Cargo.toml`. The installer is a
-wrapper: the programs, the service, the filters and the autostart of the
-icon stay the job of `stopinet install` and `stopinet uninstall`.
+programs, collects the licenses of their libraries and passes the version
+from `Cargo.toml`. The installer is a wrapper: the programs, the service,
+the filters and the autostart of the icon stay the job of `stopinet
+install` and `stopinet uninstall`.
 
 - **Install and upgrade.** After the "Ready" page Setup extracts the three
   programs into its temporary folder and runs `stopinet install` from
@@ -469,6 +470,19 @@ icon stay the job of `stopinet install` and `stopinet uninstall`.
   task off, an upgrade removes the folder of the earlier installation. The
   guide and the example configuration are in the program folder anyway,
   readable without the network.
+- **Without the programs.** `remove-filters.ps1` in the program folder
+  stops the service and removes the filters when the programs do not start,
+  see the [recovery guide](recovery.md). The network is closed at that
+  moment, so the script is installed together with them. Where Smart App
+  Control is on, the script may not work either.
+- **No Visual C++ package.** The C runtime is linked into the programs
+  (`.cargo/config.toml`), so that they start on a Windows without
+  `vcruntime140.dll`. `tools/build-installer.ps1` reads their import tables
+  and stops if one needs that library or `api-ms-win-crt-*`.
+- **Licenses.** `LICENSE.txt` in the program folder is the license of
+  stop-internet, `THIRD-PARTY.txt` has those of the libraries in the
+  programs, `THIRD-PARTY-RUST.html` those of the Rust standard library. The
+  build stops if a library has no license file.
 - **Uninstall.** Settings → Apps runs `stopinet uninstall` first. If it
   fails, the uninstaller stops before it deletes anything, so the programs
   that remove the filters stay. Then it asks whether to delete
@@ -480,15 +494,20 @@ icon stay the job of `stopinet install` and `stopinet uninstall`.
   WFP are not tested under x64 emulation on Arm64.
 - The programs and the installer are not signed. The UAC prompt shows
   "Unknown publisher", and SmartScreen may warn about a downloaded
-  installer.
+  installer. Smart App Control of Windows 11, where it is on, may block the
+  installer or a program, and it makes no exceptions for single programs.
 - Releases are built by GitHub Actions only. A version tag runs the
-  Release workflow: it builds the tagged commit with the dependencies of
-  `Cargo.lock`, runs the tests and puts the installer into a draft release
-  with its SHA-256 and a build provenance attestation signed through
-  Sigstore, so `gh attestation verify` shows that a downloaded installer
-  came from that workflow and tag. The text of the release comes from the
-  changelogs. The draft is published by hand, after section G of the
-  [manual tests](testing.md).
+  Release workflow: it builds the tagged commit with the Rust version of
+  `rust-toolchain.toml` and the dependencies of `Cargo.lock`, runs the tests
+  and puts the installer into a draft release with its SHA-256 and a build
+  provenance attestation signed through Sigstore, so `gh attestation verify`
+  shows that a downloaded installer came from that workflow and tag. The
+  text of the release comes from the changelogs. The draft is published by
+  hand, after section G of the [manual tests](testing.md).
+- Releases after 0.1.1 are immutable: once a release is published, nobody
+  can replace its files or move its tag, and a mistake is fixed with a new
+  version. GitHub signs an attestation of the published release, which
+  `gh release verify` and `gh release verify-asset` check.
 
 ## Decisions
 
