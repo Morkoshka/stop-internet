@@ -373,8 +373,10 @@ administrator rights:
   Manager under Startup apps. `install` and `uninstall` close running icons
   first, because a running program cannot be replaced or deleted.
 - One icon per session (a mutex in the `Local\` namespace). The icon comes
-  back when Explorer restarts (`TaskbarCreated`). The icons are drawn in
-  code (`stopinet-icon`). `docs/images` has SVG copies for the
+  back when Explorer restarts (`TaskbarCreated`); while the shell does not
+  take it, for example at a busy sign-in, the program tries again every
+  second. After a change of the display scale it is drawn again in the new
+  size. The icons are drawn in code (`stopinet-icon`). `docs/images` has SVG copies for the
   documentation, and a unit test checks that they match the shape, the
   colors and the signs of the code.
 
