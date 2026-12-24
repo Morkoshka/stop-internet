@@ -63,12 +63,20 @@ When the service does not run or does not answer, its menu cannot help.
   ```
 
 It stops the service and removes every filter of stop-internet, the
-persistent and boot-time ones included. The service stays installed, so
-protection returns at the next start of Windows or of the service:
+persistent and boot-time ones included. If the service does not stop, its
+process is ended. This also works while the service is crashing: Windows
+then starts it again after a few seconds, but it stays off.
+
+The service stays installed, so protection returns at the next start of
+Windows or of the service:
 
 ```powershell
 Start-Service stopinet
 ```
+
+If `panic` says that the service could not be stopped, the filters come back
+within a minute. Disable the service as below, restart Windows and run
+`stopinet panic` again.
 
 To keep it off over reboots, for example while you fix the configuration,
 disable the service as well, and set it back afterwards:

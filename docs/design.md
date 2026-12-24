@@ -298,6 +298,23 @@ every mode and state.
   shortcut "emergency off" runs `panic` without a terminal. If `uninstall`
   cannot remove every object, it keeps the programs, so that it can be run
   again.
+- **`panic` and a crash.** Windows cannot be told to forget a restart that it
+  has planned after a crash, so `panic` leaves a mark before it does anything
+  else, and the service asks Windows why it was started
+  (`QueryServiceDynamicInformation`). If the reason is a restart after a
+  failure and the mark is there, the service logs this and ends without an
+  error and without filters, so that Windows does not start it again. Any
+  other start, and one whose reason or mark cannot be read, removes the mark
+  and protects as usual. The mark is a volatile registry key in
+  `HKLM\SOFTWARE`: only administrators can write there, and it is gone after
+  a restart of Windows.
+- **`panic` and a service that does not stop.** `panic` waits up to 30
+  seconds for a service that is just starting, since it takes no requests
+  before it runs, and then 30 more for it to stop. After that it ends the
+  process of the service; the mark keeps the restart that follows from
+  protecting. If this fails as well, `panic` removes the persistent filters
+  and ends with an error, since a running service puts them back within a
+  minute.
 - **Session-only mode.** `stopinet install --session-only` starts the service
   with `--session-only`. It installs nothing persistent and keeps every rule,
   the baseline included, in its dynamic session, like a trial without a time

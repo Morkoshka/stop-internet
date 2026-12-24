@@ -5,7 +5,8 @@
 //! the session rules on top of the baseline. The tray icon and the CLI
 //! switch modes over a named pipe. "Normal internet" ends when its time is
 //! up, when the machine goes to sleep or wakes up and when a user logs on.
-//! See `docs/design.md`.
+//! After `stopinet panic` a restart that follows a crash does nothing, see
+//! [`start`]. See `docs/design.md`.
 //!
 //! The binary takes one optional argument, `--session-only`, set by
 //! `stopinet install --session-only`: nothing persistent is installed, so
@@ -16,6 +17,7 @@ mod fake;
 mod keeper;
 mod log;
 mod run;
+mod start;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -158,6 +160,11 @@ fn serve(options: &Options, log: &mut Log) -> Result<(), String> {
     };
 
     report(ServiceState::StartPending, ServiceExitCode::NO_ERROR);
+    if start::stays_off(&status, log) {
+        // Without an error, or Windows would start the service once more.
+        report(ServiceState::Stopped, ServiceExitCode::NO_ERROR);
+        return Ok(());
+    }
     let result = run::run(options, log, sender, &events, || {
         report(ServiceState::Running, ServiceExitCode::NO_ERROR);
     });
