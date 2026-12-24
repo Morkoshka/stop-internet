@@ -47,9 +47,9 @@ It does not protect against:
   The filters of the host do not see their traffic, see
   [Mapping to WFP](#mapping-to-wfp);
 - software running as administrator: it can stop the service or remove the
-  filters. Stopping is still fail-closed, removal is not: a running
-  service puts missing filters back, but only at its next check, see
-  [Lifecycle](#lifecycle);
+  filters. Stopping is still fail-closed, except in session-only mode.
+  Removal is not: a running service puts missing filters back, but only at
+  its next check, see [Lifecycle](#lifecycle);
 - anything inside the tunnel, which is the job of the VPN.
 
 ## How Happ 4.3 routes traffic on Windows
@@ -538,7 +538,8 @@ install` and `stopinet uninstall`.
   the internet. `/CONFIG=<file>` installs another configuration, also in a
   silent install (`/VERYSILENT`).
 - **Trial mode.** A task of the wizard, off by default, passes
-  `--session-only`.
+  `--session-only`. This mode has no baseline, so the network is open while
+  the service is stopped, also during an upgrade.
 - **Start menu.** A task of the wizard, on by default, adds a folder with
   the icon, "emergency off" (see
   [Tray icon and named pipe](#tray-icon-and-named-pipe)) and the

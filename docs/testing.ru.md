@@ -56,7 +56,7 @@ Windows. Для каждого шага сказано, что он меняет
 | A2 | `stopinet status` | служба running, start AutoStart, session-only; provider и sublayer «session»; 0 persistent, 0 boot-time, сколько-то session-фильтров; туннель — как в Happ. В строке `version` только что собранная версия, одна и та же у `stopinet` и у службы. |
 | A3 | Отключить Happ, открыть сайт, подключиться снова | Сайты перестают открываться примерно за 2 с; после подключения снова открываются. В журнале «tunnel down» и «tunnel up». |
 | A4 | `Stop-Service stopinet`, затем `stopinet status` | Фильтров нет, интернет без ограничений. `Start-Service stopinet` возвращает их. |
-| A5 | `Stop-Process -Name stopinet-service -Force` | Примерно через 5 с служба снова работает (`stopinet status`), в журнале новый запуск. |
+| A5 | `Stop-Process -Name stopinet-service -Force` | Примерно через 5 с служба снова работает (`stopinet status`), в журнале новый запуск. До этого интернет открыт (session-only). |
 | A6 | Сон, пробуждение | В журнале «going to sleep, mode TunnelOnly» со временем засыпания, затем «woke up, mode TunnelOnly»; туннель отслеживается как раньше. |
 | A7 | Перезагрузить Windows | Служба запускается сама; до её запуска интернет открыт (session-only). |
 

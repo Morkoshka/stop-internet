@@ -57,7 +57,7 @@ machine without stop-internet filters.
 | A2 | `stopinet status` | service running, start AutoStart, session-only; provider and sublayer "session"; 0 persistent, 0 boot-time, some session filters; tunnel as in Happ. `version` shows the version just built, the same for `stopinet` and for the service. |
 | A3 | Disconnect Happ, open a site, connect again | Sites stop loading within about 2 s; after reconnecting they load again. The log shows "tunnel down" and "tunnel up". |
 | A4 | `Stop-Service stopinet`, then `stopinet status` | All filters gone, internet unrestricted. `Start-Service stopinet` brings them back. |
-| A5 | `Stop-Process -Name stopinet-service -Force` | Within about 5 s the service runs again (`stopinet status`), the log shows a new start. |
+| A5 | `Stop-Process -Name stopinet-service -Force` | Within about 5 s the service runs again (`stopinet status`), the log shows a new start. Until then the internet is open (session-only). |
 | A6 | Sleep, wake up | The log shows "going to sleep, mode TunnelOnly" with the time of falling asleep, then "woke up, mode TunnelOnly"; the tunnel is followed as before. |
 | A7 | Restart Windows | The service starts by itself; until it does, the internet is open (session-only). |
 
