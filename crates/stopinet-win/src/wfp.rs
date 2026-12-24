@@ -170,6 +170,8 @@ impl Lifetime {
 /// A filter of the stop-internet provider found in the Base Filtering Engine.
 #[derive(Clone, Copy)]
 pub(crate) struct FilterInfo {
+    /// Id of the filter until it is deleted.
+    pub(crate) id: u64,
     /// Unique key of the filter.
     pub(crate) key: GUID,
     /// Its lifetime.
@@ -233,22 +235,22 @@ pub trait Session {
     fn abort(&self);
 
     /// Runs `body` in a WFP transaction: either all of its changes apply or
-    /// none of them do.
+    /// none of them do. After an error it is usually none, but a commit can
+    /// report an error although it has made the changes.
     fn transaction<T>(
         &self,
         body: impl FnOnce(&Self) -> Result<T, WfpError>,
     ) -> Result<T, WfpError> {
-        self.begin()?;
-        match body(self) {
-            Ok(value) => {
-                self.commit()?;
-                Ok(value)
-            }
-            Err(error) => {
-                self.abort();
-                Err(error)
-            }
+        let result = self
+            .begin()
+            .and_then(|()| body(self))
+            .and_then(|value| self.commit().map(|()| value));
+        if result.is_err() {
+            // Whichever call failed: the transaction may be open, and then no
+            // other could begin. If it is not, this does nothing.
+            self.abort();
         }
+        result
     }
 
     /// Looks up an executable. Fails if the file does not exist.
@@ -277,6 +279,11 @@ pub trait Session {
 
     /// Deletes a filter added through this session.
     fn delete_filter(&self, id: u64) -> Result<(), WfpError>;
+
+    /// Ids of all dynamic filters of stop-internet, including those that
+    /// another session has added. The list is sure to be current only when
+    /// it is made in a transaction.
+    fn dynamic_filters(&self) -> Result<Vec<u64>, WfpError>;
 }
 
 /// Open session with the Base Filtering Engine.
@@ -485,6 +492,12 @@ impl Session for Engine {
             fwp::FwpmFilterDeleteById0(self.handle, id)
         })
     }
+
+    fn dynamic_filters(&self) -> Result<Vec<u64>, WfpError> {
+        let filters = self.provider_filters()?.into_iter();
+        let dynamic = filters.filter(|f| f.lifetime == Lifetime::Dynamic);
+        Ok(dynamic.map(|f| f.id).collect())
+    }
 }
 
 impl Engine {
@@ -600,6 +613,7 @@ impl Engine {
                         && same_guid(&*filter.providerKey, &PROVIDER_KEY);
                     if ours {
                         found.push(FilterInfo {
+                            id: filter.filterId,
                             key: filter.filterKey,
                             lifetime: Lifetime::of_filter(filter.flags),
                         });

@@ -19,6 +19,8 @@ use crate::keeper::System;
 use crate::log::Log;
 
 const LUID: u64 = 7;
+/// A session that is not from the service.
+const FOREIGN: u64 = 0;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_GEN_FAILURE: u32 = 31;
@@ -57,6 +59,8 @@ pub struct State {
     pub failures: VecDeque<u32>,
     /// The next commits report an error.
     pub bad_commits: VecDeque<BadCommit>,
+    /// The next lists of dynamic filters cannot be read.
+    pub failing_lists: usize,
     /// Time that every call that changes filters takes.
     pub delay: Duration,
     /// The boot-time copies cannot be installed.
@@ -84,6 +88,7 @@ impl Default for State {
             now: Instant::now(),
             failures: VecDeque::new(),
             bad_commits: VecDeque::new(),
+            failing_lists: 0,
             delay: Duration::ZERO,
             no_boot_time: false,
             absent: BTreeSet::new(),
@@ -106,6 +111,8 @@ pub enum BadCommit {
     Made,
     /// Dropped the changes.
     Dropped,
+    /// Nothing: the transaction is still open.
+    LeftOpen,
 }
 
 /// What stop-internet has in the Base Filtering Engine.
@@ -151,6 +158,12 @@ impl Objects {
         }
     }
 
+    /// Number of dynamic filters that are not from the service.
+    pub fn foreign(&self) -> usize {
+        let foreign = |f: &&DynamicFilter| f.session == FOREIGN;
+        self.dynamic.iter().filter(foreign).count()
+    }
+
     /// The rule of "normal internet" is in place.
     pub fn permit_everything(&self) -> bool {
         self.dynamic
@@ -168,6 +181,24 @@ impl State {
     fn new_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
+    }
+
+    /// Adds the filters of a plan without the knowledge of the service: to
+    /// its own session or to another one.
+    pub fn add_unknown(&mut self, plan: &Plan, foreign: bool) {
+        let session = if foreign {
+            FOREIGN
+        } else {
+            self.there.dynamic[0].session
+        };
+        for spec in &plan.filters {
+            let filter = DynamicFilter {
+                id: self.new_id(),
+                session,
+                spec: spec.clone(),
+            };
+            self.there.dynamic.push(filter);
+        }
     }
 
     /// Filters of the plan that can be installed, and the programs that
@@ -288,13 +319,18 @@ impl Session for FakeSession {
         };
         let mut state = self.state.borrow_mut();
         let bad = state.bad_commits.pop_front();
-        if bad == Some(BadCommit::Dropped) {
-            state.there = before;
-        } else if state.there.provider == before.provider {
+        match bad {
+            Some(BadCommit::LeftOpen) => {
+                self.before.replace(Some(before));
+            }
+            Some(BadCommit::Dropped) => state.there = before,
             // Not the transaction that only registers the provider.
-            let filters = &state.there.dynamic;
-            let rules = filters.iter().map(|f| f.spec.clone()).collect();
-            state.sessions.push(rules);
+            _ if state.there.provider == before.provider => {
+                let filters = &state.there.dynamic;
+                let rules = filters.iter().map(|f| f.spec.clone()).collect();
+                state.sessions.push(rules);
+            }
+            _ => {}
         }
         bad.map_or(Ok(()), |_| failed(ERROR_GEN_FAILURE))
     }
@@ -367,6 +403,17 @@ impl Session for FakeSession {
         }
         dynamic.remove(index);
         Ok(())
+    }
+
+    fn dynamic_filters(&self) -> Result<Vec<u64>, WfpError> {
+        let in_transaction = self.before.borrow().is_some();
+        assert!(in_transaction, "the list may be out of date");
+        let mut state = self.state.borrow_mut();
+        if state.failing_lists > 0 {
+            state.failing_lists -= 1;
+            return failed(ERROR_GEN_FAILURE);
+        }
+        Ok(state.there.dynamic.iter().map(|f| f.id).collect())
     }
 }
 

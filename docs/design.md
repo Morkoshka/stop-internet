@@ -246,7 +246,9 @@ every mode and state.
   cannot be installed again: the service exits with an error and tries at
   every restart. A check that fails is repeated a minute later; the third
   failure in a row ends the service with an error, so that it starts over.
-  Boot-time copies that could not be installed do not count as missing.
+  Boot-time copies that could not be installed do not count as missing. In
+  session-only mode the same check also removes filters that the service
+  does not know of, see "Session-only mode" below.
 - **Programs that are not there yet.** WFP needs the file of a program to
   build its filter. Programs of the configuration that are not found are
   skipped, with a note in the log, and with the same check once a minute
@@ -293,6 +295,12 @@ every mode and state.
   the baseline included, in its dynamic session, like a trial without a time
   limit. Stopping the service removes every filter. It is meant for the first
   tests of the service on a real machine.
+
+  A change of the rules can report an error although it was made. The
+  service does not know of the filters it added then, and those of "normal
+  internet" would keep the network open. So in this mode every change first
+  removes all filters of the session, known or not, and if the list of them
+  cannot be read, the change is refused.
 
 ## Tray icon and named pipe
 
