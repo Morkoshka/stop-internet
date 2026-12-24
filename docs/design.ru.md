@@ -290,7 +290,7 @@ sequenceDiagram
     participant S as stopinet-service
     loop каждую секунду
         T->>S: status
-        S-->>T: ok mode=tunnel tunnel=up left=- durations=15,60,0
+        S-->>T: ok mode=tunnel tunnel=up left=- durations=15,60,0 ...
     end
     T->>S: mode proxy
     S-->>T: ok mode=proxy ...
@@ -324,14 +324,19 @@ sequenceDiagram
 
 | Запрос | Ответ |
 |---|---|
-| `status` | `ok mode=<tunnel\|proxy\|normal> tunnel=<up\|down> left=<секунды\|reset\|-> durations=<минуты,...>` |
+| `status` | `ok mode=<tunnel\|proxy\|normal> tunnel=<up\|down> left=<секунды\|reset\|-> durations=<минуты,...> skipped=<число> version=<версия>` |
 | `mode tunnel`, `mode proxy` | та же строка состояния после смены |
 | `mode normal <минуты>` | то же или `refused not-elevated`; `0` минут — до следующей перезагрузки, выхода из сна или входа |
 | что-то другое | `refused bad-request` |
 
+`skipped` — число программ без правил, потому что их файлы не нашлись (см.
+[Жизненный цикл](#жизненный-цикл)), `version` — версия службы. Оба значения
+показывает `stopinet status`. Имена программ остаются в журнале службы.
+
 `refused unavailable` значит, что служба не успела выполнить запрос,
 например потому что останавливается. Незнакомые ключи клиенты пропускают,
-поэтому более новая служба не ломает старый трей.
+поэтому более новая служба не ломает старый трей. Старая служба не
+присылает `skipped` и `version`, и новые клиенты обходятся без них.
 
 **Значок в трее.** `stopinet-tray.exe` работает в сессии пользователя без
 прав администратора:

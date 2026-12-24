@@ -133,6 +133,8 @@ Test-Path 'C:\Program Files\FlyFrogLLC\Happ\happd.exe'
 If the path in the configuration is right and the file was only missing,
 for example during an update of the client, there is nothing to do: the
 service looks for it again once a minute and logs `app happd.exe found`.
+Until then `stopinet status` shows a line "skipped" with the number of
+programs that were not found.
 If the client is elsewhere, correct the path and restart the service, see
 [After editing the configuration](#after-editing-the-configuration).
 

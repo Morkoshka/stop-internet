@@ -54,7 +54,7 @@ machine without stop-internet filters.
 | # | Do | Expect |
 |---|---|---|
 | A1 | `.\target\release\stopinet.exe install --config config\stopinet.local.toml --session-only` | "service running". Changes: programs in `C:\Program Files\stop-internet`, configuration in `C:\ProgramData\stop-internet` (writable by administrators only), service `stopinet` set to start automatically. Undo: `stopinet uninstall`. |
-| A2 | `stopinet status` | service running, start AutoStart, session-only; provider and sublayer "session"; 0 persistent, 0 boot-time, some session filters; tunnel as in Happ. |
+| A2 | `stopinet status` | service running, start AutoStart, session-only; provider and sublayer "session"; 0 persistent, 0 boot-time, some session filters; tunnel as in Happ. `version` shows the new version for `stopinet` and for the service. |
 | A3 | Disconnect Happ, open a site, connect again | Sites stop loading within about 2 s; after reconnecting they load again. The log shows "tunnel down" and "tunnel up". |
 | A4 | `Stop-Service stopinet`, then `stopinet status` | All filters gone, internet unrestricted. `Start-Service stopinet` brings them back. |
 | A5 | `Stop-Process -Name stopinet-service -Force` | Within about 5 s the service runs again (`stopinet status`), the log shows a new start. |
@@ -73,7 +73,8 @@ machine without stop-internet filters.
 | B6 | Sleep, wake up | As A6; nothing passes before the tunnel is back. |
 | B7 | Restart Windows, then shut down and power on (Fast Startup) | Before Happ connects nothing loads; after it connects everything works. The log shows a new start of the service and the baseline both times. |
 | B8 | Disconnect Happ, connect it again; then `Get-Content C:\ProgramData\stop-internet\service.log -Tail 6` | After "tunnel down", one or two lines "mode TunnelOnly, tunnel up: … filters in the session". The last one has as many filters as `stopinet status` shows. If there are two, Happ gave the adapter its address after bringing it up; the second line then follows within a fraction of a second, without waiting for the check every 2 s. |
-| B9 | `stopinet uninstall` | "service removed", every filter removed, programs deleted; configuration and log stay in `C:\ProgramData\stop-internet`. |
+| B9 | A program from `direct` that is not there yet. As administrator, add `'C:\ProgramData\stop-internet\test.exe'` to `apps` under `[direct]` in `C:\ProgramData\stop-internet\config.toml`; `Restart-Service stopinet`; `stopinet status`. Then `Copy-Item C:\Windows\System32\curl.exe C:\ProgramData\stop-internet\test.exe` and wait a minute | At first `status` has a line "skipped: 1 program not found…" and the log "note: app test.exe skipped". Within a minute after the copy the log shows "app test.exe found" and "baseline installed" with 4 more persistent filters and as many more boot-time copies, and the line "skipped" is gone. Undo: remove the line from the configuration, delete `test.exe`, restart the service. |
+| B10 | `stopinet uninstall` | "service removed", every filter removed, programs deleted; configuration and log stay in `C:\ProgramData\stop-internet`. |
 
 ## C. Tray icon and modes
 

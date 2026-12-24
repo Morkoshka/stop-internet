@@ -1,5 +1,5 @@
 //! `mode` switches the mode of the running service over its named pipe;
-//! `status` uses [`line`] to show the mode.
+//! `status` uses [`lines`] for what the service says about itself.
 
 use stopinet_core::config::MAX_DURATION_MIN;
 use stopinet_core::control::{Choice, Refusal, Remaining};
@@ -26,12 +26,36 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// The mode line of `status`.
-pub fn line() -> String {
-    match status() {
-        Ok(status) => describe(&status),
-        Err(error) => format!("unknown ({error})"),
+/// The lines of `status` that come from the service: its mode, its version
+/// next to the one of this program, and programs it did not find.
+pub fn lines() -> Vec<String> {
+    report(status())
+}
+
+fn report(status: Result<Status, String>) -> Vec<String> {
+    let own = env!("CARGO_PKG_VERSION");
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            return vec![
+                format!("mode:     unknown ({error})"),
+                format!("version:  stopinet {own}, service unknown"),
+            ];
+        }
+    };
+    let service = status.version.as_deref().unwrap_or("0.1.1 or older");
+    let mut lines = vec![
+        format!("mode:     {}", describe(&status)),
+        format!("version:  stopinet {own}, service {service}"),
+    ];
+    match status.skipped {
+        0 => {}
+        1 => lines.push("skipped:  1 program not found, its rules are missing, see the log".into()),
+        count => lines.push(format!(
+            "skipped:  {count} programs not found, their rules are missing, see the log"
+        )),
     }
+    lines
 }
 
 fn status() -> Result<Status, String> {
@@ -173,6 +197,8 @@ mod tests {
             tunnel: TunnelState::Down,
             left: Some(Remaining::Time(Duration::from_secs(61))),
             durations: vec![15],
+            skipped: 0,
+            version: None,
         };
         assert_eq!(
             describe(&status),
@@ -183,5 +209,40 @@ mod tests {
         status.mode = Mode::TunnelOnly;
         status.left = None;
         assert_eq!(describe(&status), "tunnel only, tunnel down");
+    }
+
+    #[test]
+    fn status_shows_versions_and_skipped_programs() {
+        let own = env!("CARGO_PKG_VERSION");
+        let mut status = Status {
+            mode: Mode::TunnelOnly,
+            tunnel: TunnelState::Up,
+            left: None,
+            durations: vec![15],
+            skipped: 0,
+            version: Some("9.8.7".into()),
+        };
+        assert_eq!(
+            report(Ok(status.clone())),
+            [
+                "mode:     tunnel only, tunnel up".to_owned(),
+                format!("version:  stopinet {own}, service 9.8.7"),
+            ]
+        );
+        status.skipped = 1;
+        let lines = report(Ok(status.clone()));
+        assert!(lines[2].contains("1 program not found"), "{lines:?}");
+        status.skipped = 2;
+        let lines = report(Ok(status.clone()));
+        assert!(lines[2].contains("2 programs not found"), "{lines:?}");
+
+        // An older service and none at all.
+        status.version = None;
+        let lines = report(Ok(status));
+        assert!(lines[1].ends_with("service 0.1.1 or older"), "{lines:?}");
+        let lines = report(Err("the service is not running".into()));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("unknown (the service is not running)"));
+        assert!(lines[1].contains(own));
     }
 }

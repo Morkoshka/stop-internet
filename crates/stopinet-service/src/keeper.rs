@@ -109,6 +109,14 @@ impl System for Windows {
     }
 }
 
+/// Before the first look the tunnel counts as down.
+const NOT_SEEN: Observation = Observation {
+    state: TunnelState::Down,
+    luid: None,
+    addresses: Vec::new(),
+    note: None,
+};
+
 /// What the session rules depend on: mode, tunnel state, adapter and its
 /// addresses.
 type Situation = (Mode, TunnelState, Option<u64>, Vec<IpAddr>);
@@ -177,12 +185,7 @@ impl<'a, S: System> Keeper<'a, S> {
             config,
             session_only,
             system,
-            seen: Observation {
-                state: TunnelState::Down,
-                luid: None,
-                addresses: Vec::new(),
-                note: None,
-            },
+            seen: NOT_SEEN,
             applied: None,
             baseline: BaselineReport::default(),
             session: ApplyReport::default(),
@@ -194,6 +197,14 @@ impl<'a, S: System> Keeper<'a, S> {
     /// The tunnel as last seen.
     pub fn tunnel(&self) -> TunnelState {
         self.seen.state
+    }
+
+    /// Number of programs without rules, because their files were not found.
+    /// A program that the baseline and the session both need counts once.
+    pub fn skipped_apps(&self) -> usize {
+        let skipped = [&self.baseline.skipped_apps, &self.session.skipped_apps];
+        let apps: BTreeSet<&PathBuf> = skipped.into_iter().flatten().collect();
+        apps.len()
     }
 
     /// Installs the persistent part of the policy. In session-only mode there
@@ -404,6 +415,8 @@ fn explain(error: &WfpError) -> String {
 mod tests {
     use std::collections::VecDeque;
     use std::fs;
+
+    use stopinet_core::policy::SYSTEM_SERVICES_APP;
 
     use super::*;
 
@@ -880,6 +893,7 @@ apps = ['{GAME}']
         let all = complete.system.inventory().unwrap();
 
         let mut keeper = started_without(&[GAME, DAEMON], &config, false, &mut log);
+        assert_eq!(keeper.skipped_apps(), 2);
         let before = log.text();
         assert!(keeper.system.there.persistent < all.persistent);
         for _ in 0..3 {
@@ -894,6 +908,7 @@ apps = ['{GAME}']
         check(&mut keeper, &mut log).unwrap();
         assert_eq!(keeper.system.baselines, 2);
         assert_eq!(keeper.system.sessions.len(), 1);
+        assert_eq!(keeper.skipped_apps(), 1);
         assert_eq!(keeper.system.there.persistent, all.persistent);
         assert_eq!(keeper.system.there.boot_time, all.boot_time);
         assert!(log.text().contains("app game.exe found"));
@@ -915,6 +930,20 @@ apps = ['{GAME}']
         assert_eq!(keeper.system.baselines, 1);
         check(&mut keeper, &mut log).unwrap();
         assert_eq!(keeper.system.sessions.len(), 2);
+    }
+
+    #[test]
+    fn a_program_of_two_rules_is_skipped_once() {
+        let config = config();
+        let mut log = TestLog::new("skipped-once");
+        // DHCP needs it in the baseline, DNS in proxy mode in the session.
+        let svchost = SYSTEM_SERVICES_APP;
+        let mut keeper = started_without(&[svchost], &config, false, &mut log);
+        keeper.see(NOT_SEEN, &mut log.log);
+        keeper.apply(Mode::Proxy, &mut log.log).unwrap();
+        assert_eq!(keeper.baseline.skipped_apps, [PathBuf::from(svchost)]);
+        assert_eq!(keeper.session.skipped_apps, [PathBuf::from(svchost)]);
+        assert_eq!(keeper.skipped_apps(), 1);
     }
 
     #[test]

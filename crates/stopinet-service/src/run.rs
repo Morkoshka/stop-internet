@@ -144,6 +144,8 @@ pub fn run(
                     tunnel: keeper.tunnel(),
                     left: selection.remaining(Instant::now()),
                     durations: config.normal_mode.durations_min.clone(),
+                    skipped: keeper.skipped_apps(),
+                    version: Some(env!("CARGO_PKG_VERSION").into()),
                 }),
                 Err(refusal) => Response::Refused(refusal),
             };

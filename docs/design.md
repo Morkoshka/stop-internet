@@ -287,7 +287,7 @@ sequenceDiagram
     participant S as stopinet-service
     loop every second
         T->>S: status
-        S-->>T: ok mode=tunnel tunnel=up left=- durations=15,60,0
+        S-->>T: ok mode=tunnel tunnel=up left=- durations=15,60,0 ...
     end
     T->>S: mode proxy
     S-->>T: ok mode=proxy ...
@@ -320,14 +320,20 @@ sequenceDiagram
 
 | Request | Answer |
 |---|---|
-| `status` | `ok mode=<tunnel\|proxy\|normal> tunnel=<up\|down> left=<seconds\|reset\|-> durations=<minutes,...>` |
+| `status` | `ok mode=<tunnel\|proxy\|normal> tunnel=<up\|down> left=<seconds\|reset\|-> durations=<minutes,...> skipped=<number> version=<version>` |
 | `mode tunnel`, `mode proxy` | the same state line after the change |
 | `mode normal <minutes>` | the same, or `refused not-elevated`; `0` minutes means until the next reboot, wake-up or logon |
 | anything else | `refused bad-request` |
 
+`skipped` is the number of programs without rules, because their files were
+not found (see [Lifecycle](#lifecycle)), and `version` is that of the
+service. `stopinet status` shows both. The names of the programs stay in the
+service log.
+
 `refused unavailable` means the service did not carry out the request in
 time, for example because it is stopping. Clients ignore keys they do not
-know, so a newer service does not break an older tray.
+know, so a newer service does not break an older tray. An older service
+sends neither `skipped` nor `version`, and newer clients do without them.
 
 **Tray icon.** `stopinet-tray.exe` runs in the session of the user, without
 administrator rights:

@@ -53,7 +53,7 @@ Windows. Для каждого шага сказано, что он меняет
 | # | Действие | Ожидание |
 |---|---|---|
 | A1 | `.\target\release\stopinet.exe install --config config\stopinet.local.toml --session-only` | «service running». Что меняется: программы в `C:\Program Files\stop-internet`, конфигурация в `C:\ProgramData\stop-internet` (запись только у администраторов), служба `stopinet` с автоматическим запуском. Откат: `stopinet uninstall`. |
-| A2 | `stopinet status` | служба running, start AutoStart, session-only; provider и sublayer «session»; 0 persistent, 0 boot-time, сколько-то session-фильтров; туннель — как в Happ. |
+| A2 | `stopinet status` | служба running, start AutoStart, session-only; provider и sublayer «session»; 0 persistent, 0 boot-time, сколько-то session-фильтров; туннель — как в Happ. В строке `version` новая версия и у `stopinet`, и у службы. |
 | A3 | Отключить Happ, открыть сайт, подключиться снова | Сайты перестают открываться примерно за 2 с; после подключения снова открываются. В журнале «tunnel down» и «tunnel up». |
 | A4 | `Stop-Service stopinet`, затем `stopinet status` | Фильтров нет, интернет без ограничений. `Start-Service stopinet` возвращает их. |
 | A5 | `Stop-Process -Name stopinet-service -Force` | Примерно через 5 с служба снова работает (`stopinet status`), в журнале новый запуск. |
@@ -72,7 +72,8 @@ Windows. Для каждого шага сказано, что он меняет
 | B6 | Сон, пробуждение | Как в A6; до возвращения туннеля ничего не проходит. |
 | B7 | Перезагрузить Windows, затем завершить работу и включить (Fast Startup) | Пока Happ не подключился, ничего не открывается; после подключения всё работает. В журнале оба раза — новый запуск службы и установка базового набора. |
 | B8 | Отключить Happ и подключить снова; затем `Get-Content C:\ProgramData\stop-internet\service.log -Tail 6` | После «tunnel down» одна или две строки «mode TunnelOnly, tunnel up: … filters in the session». В последней столько же фильтров, сколько показывает `stopinet status`. Если строк две, значит, Happ назначил адаптеру адрес уже после его подъёма; тогда вторая строка идёт меньше чем через секунду после первой, не дожидаясь проверки раз в 2 с. |
-| B9 | `stopinet uninstall` | «service removed», все фильтры сняты, программы удалены; конфигурация и журнал остаются в `C:\ProgramData\stop-internet`. |
+| B9 | Программа из `direct`, которой ещё нет. От имени администратора добавить `'C:\ProgramData\stop-internet\test.exe'` в `apps` раздела `[direct]` файла `C:\ProgramData\stop-internet\config.toml`; `Restart-Service stopinet`; `stopinet status`. Затем `Copy-Item C:\Windows\System32\curl.exe C:\ProgramData\stop-internet\test.exe` и подождать минуту | Сначала в `status` есть строка «skipped: 1 program not found…», а в журнале — «note: app test.exe skipped». Не позже чем через минуту после копирования в журнале «app test.exe found» и «baseline installed», где постоянных фильтров и boot-time копий на 4 больше, а строка «skipped» пропала. Откат: убрать строку из конфигурации, удалить `test.exe`, перезапустить службу. |
+| B10 | `stopinet uninstall` | «service removed», все фильтры сняты, программы удалены; конфигурация и журнал остаются в `C:\ProgramData\stop-internet`. |
 
 ## C. Значок в трее и режимы
 

@@ -11,12 +11,14 @@
 //! | `mode normal <minutes>` | "normal internet", `0` without a time limit; needs an elevated administrator |
 //!
 //! The answer is the state after the request,
-//! `ok mode=normal tunnel=up left=840 durations=15,60,0`, or a refusal,
-//! `refused not-elevated`, `refused bad-request` or `refused unavailable`.
-//! `left` is in seconds, `reset` without a time limit and `-` in the
-//! protected modes; `durations` are the choices offered for "normal
-//! internet". Clients ignore keys they do not know, so that new keys do not
-//! break older clients.
+//! `ok mode=normal tunnel=up left=840 durations=15,60,0 skipped=0 version=0.1.1`,
+//! or a refusal, `refused not-elevated`, `refused bad-request` or
+//! `refused unavailable`. `left` is in seconds, `reset` without a time limit
+//! and `-` in the protected modes; `durations` are the choices offered for
+//! "normal internet"; `skipped` is the number of programs without rules,
+//! because their files were not found, and `version` that of the service.
+//! Clients ignore keys they do not know, so that new keys do not break older
+//! clients. Services up to 0.1.1 send neither `skipped` nor `version`.
 
 use std::fmt;
 use std::time::Duration;
@@ -52,6 +54,11 @@ pub struct Status {
     /// Durations of "normal internet" offered in the tray menu, in minutes;
     /// `0` means without a time limit.
     pub durations: Vec<u32>,
+    /// Programs that have no rules, because their files were not found. Only
+    /// a number: the names are in the service log.
+    pub skipped: usize,
+    /// Version of the service; `None` if it is too old to send it.
+    pub version: Option<String>,
 }
 
 /// The answer of the service.
@@ -130,6 +137,7 @@ impl Response {
 
 fn parse_status<'a>(pairs: impl Iterator<Item = &'a str>) -> Result<Response, ProtocolError> {
     let (mut mode, mut tunnel, mut left, mut durations) = (None, None, None, Vec::new());
+    let (mut skipped, mut version) = (0, None);
     for pair in pairs {
         let (key, value) = pair
             .split_once('=')
@@ -155,6 +163,12 @@ fn parse_status<'a>(pairs: impl Iterator<Item = &'a str>) -> Result<Response, Pr
                     .map(|d| d.parse().map_err(|_| error(format!("bad duration {d}"))))
                     .collect::<Result<_, _>>()?;
             }
+            "skipped" => {
+                skipped = value
+                    .parse()
+                    .map_err(|_| error(format!("bad skipped={}", shorten(value))))?;
+            }
+            "version" => version = Some(value.to_owned()).filter(|v| !v.is_empty()),
             // Newer services may add keys.
             _ => {}
         }
@@ -165,6 +179,8 @@ fn parse_status<'a>(pairs: impl Iterator<Item = &'a str>) -> Result<Response, Pr
             tunnel,
             left,
             durations,
+            skipped,
+            version,
         })),
         _ => Err(error("mode, tunnel or left is missing")),
     }
@@ -196,7 +212,11 @@ impl fmt::Display for Response {
                     }
                     write!(f, "{minutes}")?;
                 }
-                Ok(())
+                write!(f, " skipped={}", status.skipped)?;
+                match &status.version {
+                    Some(version) => write!(f, " version={version}"),
+                    None => Ok(()),
+                }
             }
             Self::Refused(reason) => f.write_str(match reason {
                 Refusal::NotElevated => "refused not-elevated",
@@ -227,6 +247,8 @@ mod tests {
             tunnel: TunnelState::Up,
             left,
             durations: vec![15, 60, 0],
+            skipped: 2,
+            version: Some("0.1.2".into()),
         })
     }
 
@@ -295,8 +317,33 @@ mod tests {
         );
         assert_eq!(
             response.to_string(),
-            "ok mode=normal tunnel=up left=840 durations=15,60,0"
+            "ok mode=normal tunnel=up left=840 durations=15,60,0 skipped=2 version=0.1.2"
         );
+    }
+
+    #[test]
+    fn an_older_service_sends_neither_skipped_nor_version() {
+        let line = "ok mode=tunnel tunnel=up left=- durations=15,60,0";
+        let Ok(Response::Status(status)) = Response::parse(line) else {
+            panic!("{line}");
+        };
+        assert_eq!(status.skipped, 0);
+        assert_eq!(status.version, None);
+        assert_eq!(status.durations, [15, 60, 0]);
+    }
+
+    #[test]
+    fn an_older_client_finds_its_keys_where_they_were() {
+        // Clients up to 0.1.1 split the line at spaces, need `key=value` in
+        // every word after `ok` and skip the keys they do not know.
+        let line = status(Mode::Proxy, None).to_string();
+        let (known, new) = line.split_at(line.find(" skipped=").unwrap());
+        assert_eq!(known, "ok mode=proxy tunnel=up left=- durations=15,60,0");
+        for word in new.split_ascii_whitespace() {
+            let (key, value) = word.split_once('=').unwrap();
+            assert!(!["mode", "tunnel", "left", "durations"].contains(&key));
+            assert!(!value.is_empty());
+        }
     }
 
     #[test]
@@ -309,6 +356,8 @@ mod tests {
                 tunnel: TunnelState::Down,
                 left: None,
                 durations: Vec::new(),
+                skipped: 0,
+                version: None,
             }))
         );
     }
@@ -322,6 +371,7 @@ mod tests {
             "ok mode=off tunnel=up left=-",
             "ok mode=tunnel tunnel=up left=soon",
             "ok mode=tunnel tunnel=up left=- durations=15,x",
+            "ok mode=tunnel tunnel=up left=- skipped=some",
             "ok mode tunnel",
             "refused",
             "refused angry",

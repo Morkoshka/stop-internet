@@ -943,6 +943,8 @@ mod tests {
             tunnel: TunnelState::Up,
             left: None,
             durations: vec![15, 60, 0],
+            skipped: 0,
+            version: None,
         });
         let mut actions = Vec::new();
         assert!(Menu::build(&view.menu(true, Lang::English), &mut actions).is_some());

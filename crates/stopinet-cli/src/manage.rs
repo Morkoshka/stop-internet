@@ -300,7 +300,9 @@ pub fn status(options: &Options) -> Result<(), String> {
             scm_error("cannot open the service manager", &error)
         ),
     }
-    println!("mode:     {}", crate::mode::line());
+    for line in crate::mode::lines() {
+        println!("{line}");
+    }
 
     match inventory() {
         Ok(found) => {

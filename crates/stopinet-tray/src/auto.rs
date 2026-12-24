@@ -134,6 +134,8 @@ mod tests {
             tunnel: TunnelState::Down,
             left: None,
             durations: vec![15, 60, 0],
+            skipped: 0,
+            version: None,
         })
     }
 

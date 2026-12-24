@@ -356,6 +356,8 @@ mod tests {
             tunnel,
             left,
             durations: vec![15, 60, 0],
+            skipped: 0,
+            version: None,
         })
     }
 
