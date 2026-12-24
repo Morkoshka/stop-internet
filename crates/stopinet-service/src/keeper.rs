@@ -27,7 +27,8 @@ use crate::log::Log;
 const RETRY_PAUSES: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
 
 /// No further attempt after this time, because an attempt can take long by
-/// itself, and a client of the pipe waits for its answer.
+/// itself, and a client of the pipe waits for its answer. Only the first one
+/// in a new session is made in any case, see [`Keeper::apply`].
 const RETRY_LIMIT: Duration = Duration::from_secs(2);
 
 /// How often the filters are checked, see [`Keeper::check`].
@@ -98,9 +99,10 @@ impl System for Windows {
 /// internet", would then stay for good. Closing the session removes them
 /// all, the baseline blocks at once, and the next change opens a new session.
 ///
-/// Without a baseline nothing would block then, so the session stays open.
-/// Its next change removes the filters that nobody knows of, see
-/// [`Firewall::apply`].
+/// Without a baseline nothing would block then, so the session stays open
+/// with the earlier rules. They go on blocking, unless they are those of
+/// "normal internet". The next change removes the filters that nobody knows
+/// of, see [`Firewall::apply`].
 fn in_session<F, T>(
     session: &mut Option<F>,
     baseline: bool,
@@ -233,8 +235,10 @@ impl<'a, S: System> Keeper<'a, S> {
             return Ok(());
         }
         let plan = self.baseline_plan();
+        let started = self.system.now();
         let report = retry(
             &mut self.system,
+            started,
             |system, _| system.install_baseline(&plan),
             |error| {
                 log.write(format_args!(
@@ -295,14 +299,49 @@ impl<'a, S: System> Keeper<'a, S> {
         } else {
             plan.only(Scope::Session)
         };
+        // Whatever happens now, the rules in place are no longer the old ones.
+        self.applied = None;
+        let started = self.system.now();
+        let mut result = self.change(&plan, started, log);
+        // To give up without a baseline is to open the network. The error may
+        // be in the session itself, for example when its provider is gone, so
+        // a new one gets a chance first.
+        if self.session_only
+            && self.firewall.is_some()
+            && let Err(error) = &result
+        {
+            log.write(format_args!(
+                "cannot apply the rules, trying again in a new session: {error}"
+            ));
+            self.firewall = None;
+            result = self.change(&plan, started, log);
+        }
+        let report = result.map_err(|e| format!("cannot apply the rules: {}", explain(&e)))?;
+        log.write(format_args!(
+            "mode {mode:?}, tunnel {}: {} filters in the session",
+            self.seen.state.word(),
+            report.filters
+        ));
+        write_notes(&report.warnings, log);
+        self.session = report;
+        self.applied = Some(situation);
+        Ok(())
+    }
+
+    /// Replaces the rules in the session with those of `plan`, see [`retry`].
+    fn change(
+        &mut self,
+        plan: &Plan,
+        started: Instant,
+        log: &mut Log,
+    ) -> Result<ApplyReport, WfpError> {
         // Session rules need the sublayer of the baseline. When it is gone,
         // the baseline is gone too and nothing blocks, so it comes first.
         let baseline = (!self.session_only).then(|| self.baseline_plan());
-        // Whatever happens now, the rules in place are no longer the old ones.
-        self.applied = None;
         let mut installed = None;
         let result = retry(
             &mut self.system,
+            started,
             |system, previous| {
                 if let Some(baseline) = &baseline
                     && previous.is_some_and(WfpError::is_foundation_missing)
@@ -318,7 +357,7 @@ impl<'a, S: System> Keeper<'a, S> {
                     }
                 };
                 in_session(&mut self.firewall, baseline.is_some(), open, |firewall| {
-                    firewall.apply(&plan)
+                    firewall.apply(plan)
                 })
             },
             |error| {
@@ -330,16 +369,7 @@ impl<'a, S: System> Keeper<'a, S> {
         if let Some(report) = installed {
             self.baseline_installed(report, log);
         }
-        let report = result.map_err(|e| format!("cannot apply the rules: {}", explain(&e)))?;
-        log.write(format_args!(
-            "mode {mode:?}, tunnel {}: {} filters in the session",
-            self.seen.state.word(),
-            report.filters
-        ));
-        write_notes(&report.warnings, log);
-        self.session = report;
-        self.applied = Some(situation);
-        Ok(())
+        result
     }
 
     /// Once a minute looks whether the filters are still there, and puts them
@@ -418,15 +448,16 @@ impl<'a, S: System> Keeper<'a, S> {
     }
 }
 
-/// Tries a change up to three times, with short pauses. An attempt gets the
-/// error of the previous one. `failed` hears about every error that is
-/// followed by another attempt.
+/// Tries a change up to three times, with short pauses, but not again later
+/// than [`RETRY_LIMIT`] after `started`. An attempt gets the error of the
+/// previous one. `failed` hears about every error that is followed by another
+/// attempt.
 fn retry<S: System, T>(
     system: &mut S,
+    started: Instant,
     mut attempt: impl FnMut(&mut S, Option<&WfpError>) -> Result<T, WfpError>,
     mut failed: impl FnMut(&WfpError),
 ) -> Result<T, WfpError> {
-    let started = system.now();
     let mut previous = None;
     for pause in RETRY_PAUSES {
         match attempt(system, previous.as_ref()) {
@@ -726,12 +757,65 @@ mod tests {
     }
 
     #[test]
+    fn without_a_baseline_a_new_session_comes_before_giving_up() {
+        let config = config();
+        let mut log = TestLog::new("new-session");
+        let mut keeper = started(&config, true, &mut log);
+        let protected = keeper.system.state().there.inventory();
+        for bad in [BadCommit::Made, BadCommit::Dropped, BadCommit::LeftOpen] {
+            // Three attempts in the old session, then two that cannot even
+            // register the provider in a new one.
+            for count in 3..=5 {
+                for mode in [Mode::Normal, Mode::TunnelOnly] {
+                    let case = format!("{count} times {bad:?}, {mode:?}");
+                    keeper.system.state().bad_commits = vec![bad; count].into();
+                    keeper.apply(mode, &mut log.log).expect(&case);
+                    let state = keeper.system.state();
+                    assert!(state.bad_commits.is_empty(), "{case}");
+                    let open = state.there.permit_everything();
+                    assert_eq!(open, mode == Mode::Normal, "{case}");
+                    let complete = state.there.inventory() == protected;
+                    assert_eq!(complete, mode == Mode::TunnelOnly, "{case}");
+                }
+            }
+        }
+        let text = log.text();
+        let new_session = "trying again in a new session";
+        assert_eq!(text.matches(new_session).count(), 18, "{text}");
+
+        // Nothing helps: three attempts in each of the two sessions.
+        keeper.system.state().failures = VecDeque::from([31; 9]);
+        let error = keeper.apply(Mode::Proxy, &mut log.log).unwrap_err();
+        assert!(error.starts_with("cannot apply the rules: "), "{error}");
+        assert_eq!(keeper.system.state().failures.len(), 3);
+        assert_eq!(keeper.applied, None);
+        // The rules went with the old session.
+        assert_eq!(
+            keeper.system.state().there.inventory(),
+            Inventory::default()
+        );
+
+        // The time for slow errors does not start again with the new session,
+        // but one attempt is made there in any case.
+        for (delay, attempts, pauses) in [(700, 3, 1), (2000, 2, 0)] {
+            let mut keeper = started(&config, true, &mut log);
+            keeper.system.state().failures = VecDeque::from([31; 9]);
+            keeper.system.state().delay = Duration::from_millis(delay);
+            assert!(keeper.apply(Mode::Proxy, &mut log.log).is_err());
+            assert_eq!(keeper.system.state().failures.len(), 9 - attempts);
+            assert_eq!(keeper.system.state().pauses.len(), pauses);
+        }
+    }
+
+    #[test]
     fn slow_errors_are_not_repeated() {
         let mut fake = Fake::default();
         fake.state().failures = VecDeque::from([31; 9]);
         fake.state().delay = RETRY_LIMIT;
+        let started = fake.now();
         let result = retry(
             &mut fake,
+            started,
             |fake, _| fake.state().call(),
             |_| panic!("no second attempt"),
         );
@@ -862,7 +946,7 @@ mod tests {
         // Without a baseline of its own the session has all rules.
         let mut keeper = started(&config, true, &mut log);
         let complete = keeper.system.state().there.inventory();
-        keeper.system.state().there.dynamic.clear();
+        keeper.system.state().there = Objects::default();
         check(&mut keeper, &mut log).unwrap();
         assert_eq!(keeper.system.state().there.inventory(), complete);
         assert_eq!(keeper.system.state().baselines, 0);
@@ -943,7 +1027,7 @@ mod tests {
         assert_eq!(keeper.system.state().baselines, 1);
         // Nor is there one to install in session-only mode.
         let mut keeper = started(&config, true, &mut log);
-        keeper.system.state().failures = VecDeque::from([FWP_E_SUBLAYER_NOT_FOUND; 3]);
+        keeper.system.state().failures = VecDeque::from([FWP_E_SUBLAYER_NOT_FOUND; 9]);
         assert!(keeper.apply(Mode::Proxy, &mut log.log).is_err());
         assert_eq!(keeper.system.state().baselines, 0);
     }

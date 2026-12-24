@@ -216,10 +216,10 @@ every mode and state.
   attempt the baseline alone blocks and nothing of "normal internet" is
   left. If the last attempt fails too, the service exits with an error, the
   baseline goes on blocking, and the service control manager starts the
-  service again. Two exceptions: a session-only service keeps its session
-  and the earlier rules between the attempts, because nothing else blocks
-  there; and a baseline that is complete except for a program that has just
-  turned up is tried again a minute later, without ending the service.
+  service again. Two exceptions: a baseline that is complete except for a
+  program that has just turned up is tried again a minute later, without
+  ending the service; and session-only mode has no baseline, so there an
+  error can open the network, see "Session-only mode" below.
 
 ## Lifecycle
 
@@ -296,11 +296,27 @@ every mode and state.
   limit. Stopping the service removes every filter. It is meant for the first
   tests of the service on a real machine.
 
-  A change of the rules can report an error although it was made. The
-  service does not know of the filters it added then, and those of "normal
-  internet" would keep the network open. So in this mode every change first
-  removes all filters of the session, known or not, and if the list of them
-  cannot be read, the change is refused.
+  This mode protects less when something goes wrong: where the points above
+  leave the blocking to the baseline, nothing blocks here once the session
+  is closed.
+  - After a failed attempt to change the rules the session stays open with
+    the earlier ones. The rules of a protected mode go on blocking, but
+    those of "normal internet" leave the network open until an attempt
+    succeeds.
+  - Windows can report an error for a change that it has made. The service
+    does not know of the new filters then, and those of "normal internet"
+    would keep the network open. So every change first removes all filters
+    of the session, known or not. If the list of them cannot be read, the
+    change is refused.
+  - If every attempt fails, the service closes the session, which opens the
+    network, and tries again in a new one: at least once, and up to three
+    times while the same 2 seconds last.
+  - If that fails too, the service exits with an error. The network stays
+    open until the service control manager has started the service again: 5
+    seconds after the first failure, 10 after the second and 30 after each
+    further one. If the start keeps failing, there is no limit to this. The
+    same goes for a crash, a failed start and the third failed check in a
+    row.
 
 ## Tray icon and named pipe
 
