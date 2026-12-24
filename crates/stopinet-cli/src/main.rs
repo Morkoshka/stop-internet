@@ -8,6 +8,8 @@
 //!   [`manage`].
 //! - `mode` switches the mode of the running service, see [`mode`].
 
+mod files;
+mod install;
 mod manage;
 mod mode;
 
@@ -39,7 +41,8 @@ Usage:
       Without --config the installed configuration is kept. With
       --session-only the service keeps nothing persistent: stopping it
       removes every filter. Run again to update, or to switch between
-      session-only and persistent.
+      session-only and persistent. If a step fails, the earlier version
+      comes back.
 
   stopinet uninstall
       Stop and remove the service, every filter, the tray icon and the

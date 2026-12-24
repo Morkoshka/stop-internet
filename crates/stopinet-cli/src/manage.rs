@@ -4,7 +4,8 @@
 //!   administrators can change them there, which matters for a LocalSystem
 //!   service), the configuration to the data folder, registers the service
 //!   with restart on failure and starts it. The tray icon starts at every
-//!   sign-in of every user, and right away in this session.
+//!   sign-in of every user, and right away in this session. If a step fails,
+//!   the earlier version comes back, see [`crate::install`].
 //! - `uninstall` removes the service, every WFP object, the autostart of the
 //!   tray icon and the programs. If a WFP object is left, the programs stay,
 //!   so that it can be run again.
@@ -15,7 +16,6 @@
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -28,15 +28,17 @@ use stopinet_win::scm::end_process;
 use stopinet_win::security::restrict_to_admins;
 use stopinet_win::{Lifetime, RemovalReport, observe_tunnel, panic_mark, tray};
 use windows_service::service::{
-    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceDependency,
-    ServiceErrorControl, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
-    ServiceStartType, ServiceState, ServiceType,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceConfig, ServiceDependency,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceInfo, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+use crate::files::{self, Content, Replacement};
+use crate::install::{Before, Installation, Machine, Registration};
 use crate::{Options, explain};
 
-const INSTALL_DIR: &str = r"C:\Program Files\stop-internet";
+pub(crate) const INSTALL_DIR: &str = r"C:\Program Files\stop-internet";
 const SERVICE_EXE: &str = "stopinet-service.exe";
 const CLI_EXE: &str = "stopinet.exe";
 const TRAY_EXE: &str = "stopinet-tray.exe";
@@ -69,8 +71,11 @@ const STATE_POLL: Duration = Duration::from_millis(250);
 /// How long a process that was ended, and its filters, get to go away.
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 
+const NO_ERROR: u32 = 0;
+const ERROR_SERVICE_NEVER_STARTED: u32 = 1077;
 const ERROR_ACCESS_DENIED: i32 = 5;
-const ERROR_SHARING_VIOLATION: i32 = 32;
+pub(crate) const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: i32 = 1061;
 const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
@@ -112,80 +117,220 @@ pub fn install(options: &Options) -> Result<(), String> {
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
     .map_err(|e| scm_error("cannot open the service manager", &e))?;
-    let existing = open_service(&manager, MANAGE_ACCESS)?;
-    // A running tray icon locks its program. Close it before the service
-    // stops, so that a failure here leaves the protection as it was.
-    let installed_tray = Path::new(INSTALL_DIR).join(TRAY_EXE);
-    close_tray(&installed_tray)?;
-    if let Some(service) = &existing {
-        stop(service)?;
-    }
+    let service = open_service(&manager, MANAGE_ACCESS)?;
+    let before = look_before(service.as_ref())?;
 
-    fs::create_dir_all(DATA_DIR).map_err(|e| format!("cannot create {DATA_DIR}: {e}"))?;
-    restrict_to_admins(Path::new(DATA_DIR))
-        .map_err(|e| format!("cannot set permissions on {DATA_DIR}: {e}"))?;
-    if let Some(text) = &new_config {
-        fs::write(DEFAULT_PATH, text).map_err(|e| format!("cannot write {DEFAULT_PATH}: {e}"))?;
-        println!("configuration written to {DEFAULT_PATH}");
+    // The service goes on protecting while everything that takes long or can
+    // easily fail is done.
+    let install_dir = Path::new(INSTALL_DIR);
+    let data_dir = Path::new(DATA_DIR);
+    let new_dirs: Vec<&Path> = [install_dir, data_dir]
+        .into_iter()
+        .filter(|dir| !dir.exists())
+        .collect();
+    let mut machine = Windows {
+        manager,
+        service,
+        tray_closed: false,
+    };
+    let result = prepare(&source_dir, new_config).and_then(|(programs, config)| {
+        Installation {
+            machine: &mut machine,
+            before,
+            session_only: options.session_only,
+            programs,
+            config,
+        }
+        .run()
+    });
+    if let Err(error) = result {
+        // Only if they are empty: the log says why a service did not start.
+        for dir in new_dirs {
+            let _ = fs::remove_dir(dir);
+        }
+        return Err(error);
     }
+    println!("service running. Log: {LOG_PATH}");
 
-    fs::create_dir_all(INSTALL_DIR).map_err(|e| format!("cannot create {INSTALL_DIR}: {e}"))?;
-    for exe in [SERVICE_EXE, CLI_EXE, TRAY_EXE] {
-        copy_program(&source_dir.join(exe), &Path::new(INSTALL_DIR).join(exe))?;
-    }
-    println!("programs copied to {INSTALL_DIR}");
     // The service protects without the icon, so this is not fatal.
-    match tray::register_autostart(&installed_tray) {
+    let tray = install_dir.join(TRAY_EXE);
+    match tray::register_autostart(&tray) {
         Ok(()) => println!("tray icon set to start at every sign-in"),
         Err(error) => println!("cannot set the tray icon to start at sign-in: {error}"),
     }
+    start_tray(&tray);
+    Ok(())
+}
 
-    if options.session_only {
-        // A baseline left by a full install would keep blocking and would
-        // stop the session-only service from registering its own objects.
+/// Whether there is something to go back to if the installation fails.
+fn look_before(service: Option<&Service>) -> Result<Before, String> {
+    // If they cannot be counted, they have to be assumed.
+    let baseline = inventory().map_or(true, |found| found.persistent > 0);
+    let Some(service) = service else {
+        return Ok(Before {
+            service: None,
+            on: false,
+            baseline,
+        });
+    };
+    let status = service
+        .query_status()
+        .map_err(|e| scm_error("cannot query the service", &e))?;
+    let config = service
+        .query_config()
+        .map_err(|e| scm_error("cannot query the service", &e))?;
+    Ok(Before {
+        service: Some(Registration {
+            session_only: is_session_only(&config),
+            start: config.start_type,
+        }),
+        on: is_on(
+            status.current_state,
+            &status.exit_code,
+            panic_mark::is_left().unwrap_or(false),
+        ),
+        baseline,
+    })
+}
+
+/// Whether the service protects, or will again without being asked: after a
+/// crash Windows starts it once more, unless `panic` left its mark.
+fn is_on(state: ServiceState, exit_code: &ServiceExitCode, marked: bool) -> bool {
+    let ended_well = matches!(
+        exit_code,
+        ServiceExitCode::Win32(NO_ERROR | ERROR_SERVICE_NEVER_STARTED)
+    );
+    state != ServiceState::Stopped || !(ended_well || marked)
+}
+
+/// Puts the new files next to the installed ones. The programs come first,
+/// then the configuration if there is a new one.
+fn prepare(
+    source_dir: &Path,
+    new_config: Option<String>,
+) -> Result<(Replacement, Replacement), String> {
+    fs::create_dir_all(DATA_DIR).map_err(|e| format!("cannot create {DATA_DIR}: {e}"))?;
+    restrict_to_admins(Path::new(DATA_DIR))
+        .map_err(|e| format!("cannot set permissions on {DATA_DIR}: {e}"))?;
+    fs::create_dir_all(INSTALL_DIR).map_err(|e| format!("cannot create {INSTALL_DIR}: {e}"))?;
+    let mut programs = Vec::new();
+    for exe in [SERVICE_EXE, CLI_EXE, TRAY_EXE] {
+        let (source, target) = (source_dir.join(exe), Path::new(INSTALL_DIR).join(exe));
+        // The installed `stopinet.exe` may run `install` again.
+        if is_same_file(&source, &target) {
+            continue;
+        }
+        // The service and the icons are closed later on, a `stopinet trial`
+        // in another window is not.
+        if exe == CLI_EXE && in_use(&target) {
+            return Err(format!(
+                "{} is still running. Wait until it has ended or close it, and run this again.",
+                target.display()
+            ));
+        }
+        programs.push((Content::Copy(source), target));
+    }
+    let mut programs = Replacement::prepare(programs)?;
+    let config = new_config.map(|text| (Content::Text(text), DEFAULT_PATH.into()));
+    match Replacement::prepare(config) {
+        Ok(config) => Ok((programs, config)),
+        Err(error) => {
+            programs.undo();
+            Err(error)
+        }
+    }
+}
+
+/// The real system for [`Installation`].
+struct Windows {
+    manager: ServiceManager,
+    service: Option<Service>,
+    tray_closed: bool,
+}
+
+impl Windows {
+    fn service(&self) -> Result<&Service, String> {
+        self.service
+            .as_ref()
+            .ok_or_else(|| "the service is not installed".into())
+    }
+}
+
+impl Machine for Windows {
+    fn close_tray(&mut self) -> Result<(), String> {
+        let tray = Path::new(INSTALL_DIR).join(TRAY_EXE);
+        close_tray(&tray, &mut self.tray_closed)
+    }
+
+    fn reopen_tray(&mut self) {
+        if self.tray_closed {
+            start_tray(&Path::new(INSTALL_DIR).join(TRAY_EXE));
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        self.service.as_ref().map_or(Ok(()), stop)
+    }
+
+    fn switch_off(&mut self) -> Result<(), String> {
+        let Some(service) = &self.service else {
+            return Ok(());
+        };
+        if switch_off(service)? == HowStopped::Ended {
+            wait_for_session_filters();
+        }
+        Ok(())
+    }
+
+    fn register(&mut self, registration: Registration) -> Result<(), String> {
+        let info = service_info(registration);
+        match &self.service {
+            Some(service) => service
+                .change_config(&info)
+                .map_err(|e| scm_error("cannot update the service", &e))?,
+            None => {
+                self.service = Some(
+                    self.manager
+                        .create_service(&info, MANAGE_ACCESS)
+                        .map_err(|e| scm_error("cannot create the service", &e))?,
+                );
+            }
+        }
+        configure(self.service()?)
+    }
+
+    fn unregister(&mut self) -> Result<(), String> {
+        let Some(service) = self.service.take() else {
+            return Ok(());
+        };
+        service
+            .delete()
+            .map_err(|e| scm_error("cannot remove the service", &e))
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        start(self.service()?)
+    }
+
+    fn remove_filters(&mut self) -> Result<(), String> {
         let report = remove_all().map_err(explain)?;
         if report.filters > 0 {
             println!("persistent baseline removed ({} filters)", report.filters);
         }
-        if !report.is_complete() {
-            return Err(failures("cannot remove the persistent baseline", &report));
+        if report.is_complete() {
+            Ok(())
+        } else {
+            Err(failures("cannot remove the persistent baseline", &report))
         }
     }
 
-    let info = service_info(options.session_only);
-    let service = match existing {
-        Some(service) => {
-            service
-                .change_config(&info)
-                .map_err(|e| scm_error("cannot update the service", &e))?;
-            service
+    fn stay_off_after_crash(&mut self, off: bool) {
+        // The service removes the mark as well when it is started.
+        if off {
+            leave_mark();
+        } else if let Err(error) = panic_mark::clear() {
+            println!("cannot remove the mark of `stopinet panic`: {error}");
         }
-        None => manager
-            .create_service(&info, MANAGE_ACCESS)
-            .map_err(|e| scm_error("cannot create the service", &e))?,
-    };
-    configure(&service)?;
-    println!(
-        "service \"{SERVICE_NAME}\" registered{}",
-        if options.session_only {
-            " in session-only mode"
-        } else {
-            ""
-        }
-    );
-
-    service
-        .start::<&str>(&[])
-        .map_err(|e| scm_error("cannot start the service", &e))?;
-    match wait_for(&service, |s| s != ServiceState::StartPending)? {
-        ServiceState::Running => {
-            println!("service running. Log: {LOG_PATH}");
-            start_tray(&installed_tray);
-            Ok(())
-        }
-        state => Err(format!(
-            "the service did not start (state {state:?}). See {LOG_PATH}"
-        )),
     }
 }
 
@@ -196,7 +341,7 @@ pub fn uninstall() -> Result<(), String> {
     let existing = open_service(&manager, MANAGE_ACCESS)?;
 
     let installed_tray = Path::new(INSTALL_DIR).join(TRAY_EXE);
-    if let Err(error) = close_tray(&installed_tray) {
+    if let Err(error) = close_tray(&installed_tray, &mut false) {
         println!("{error}");
     }
     match tray::unregister_autostart() {
@@ -212,6 +357,8 @@ pub fn uninstall() -> Result<(), String> {
                 .delete()
                 .map_err(|e| scm_error("cannot remove the service", &e))?;
             println!("service removed");
+            // Nobody is left to read it.
+            let _ = panic_mark::clear();
         }
         None => println!("service not installed"),
     }
@@ -233,16 +380,16 @@ pub fn uninstall() -> Result<(), String> {
         .and_then(|p| p.canonicalize().ok());
     for exe in [SERVICE_EXE, CLI_EXE, TRAY_EXE] {
         let path = Path::new(INSTALL_DIR).join(exe);
+        files::remove_leftovers(&path);
         if path.canonicalize().ok().is_some_and(|p| Some(p) == current) {
             println!("{} is running now; delete it by hand", path.display());
             continue;
         }
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => println!("cannot delete {}: {e}", path.display()),
+        if let Err(e) = files::remove(&path) {
+            println!("cannot delete {}: {e}", path.display());
         }
     }
+    files::remove_leftovers(Path::new(DEFAULT_PATH));
     let _ = fs::remove_dir(INSTALL_DIR);
     println!("configuration and log kept in {DATA_DIR}");
     Ok(())
@@ -266,11 +413,8 @@ pub fn panic() -> Result<(), String> {
         Ok(_) => {}
         Err(error) => println!("{error}"),
     }
-    if let Ok(HowStopped::Ended) = &stopped {
-        // Windows drops the filters of a session after its process has gone.
-        wait_until(PROCESS_TIMEOUT, || {
-            inventory().is_ok_and(|found| found.dynamic == 0)
-        });
+    if stopped == Ok(HowStopped::Ended) {
+        wait_for_session_filters();
     }
 
     // The session filters of the service go away only with its session.
@@ -394,11 +538,7 @@ fn print_service(service: &Service) {
         .as_ref()
         .map(|c| format!("{:?}", c.start_type))
         .unwrap_or_default();
-    let session_only = config.as_ref().is_ok_and(|c| {
-        c.executable_path
-            .to_string_lossy()
-            .contains(SESSION_ONLY_ARG)
-    });
+    let session_only = config.as_ref().is_ok_and(is_session_only);
     match state {
         Ok(state) => println!(
             "service:  {state}, start {start}{}",
@@ -411,15 +551,22 @@ fn print_service(service: &Service) {
     }
 }
 
-fn service_info(session_only: bool) -> ServiceInfo {
+fn is_session_only(config: &ServiceConfig) -> bool {
+    config
+        .executable_path
+        .to_string_lossy()
+        .contains(SESSION_ONLY_ARG)
+}
+
+fn service_info(registration: Registration) -> ServiceInfo {
     ServiceInfo {
         name: SERVICE_NAME.into(),
         display_name: DISPLAY_NAME.into(),
         service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
+        start_type: registration.start,
         error_control: ServiceErrorControl::Normal,
         executable_path: Path::new(INSTALL_DIR).join(SERVICE_EXE),
-        launch_arguments: if session_only {
+        launch_arguments: if registration.session_only {
             vec![OsString::from(SESSION_ONLY_ARG)]
         } else {
             Vec::new()
@@ -503,6 +650,36 @@ fn switch_off(service: &Service) -> Result<HowStopped, String> {
     }
 }
 
+/// Windows drops the filters of a session shortly after its process has gone.
+fn wait_for_session_filters() {
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while inventory().is_ok_and(|found| found.dynamic > 0) && Instant::now() < deadline {
+        thread::sleep(STATE_POLL);
+    }
+}
+
+/// Starts the service and waits until it runs.
+fn start(service: &Service) -> Result<(), String> {
+    match service.start::<&str>(&[]) {
+        Ok(()) => {}
+        Err(error) if os_error(&error) == Some(ERROR_SERVICE_ALREADY_RUNNING) => {
+            // Windows was faster and restarted it after a crash, maybe before
+            // the last file was in place.
+            stop(service)?;
+            service
+                .start::<&str>(&[])
+                .map_err(|e| scm_error("cannot start the service", &e))?;
+        }
+        Err(error) => return Err(scm_error("cannot start the service", &error)),
+    }
+    match wait_for(service, |s| s != ServiceState::StartPending)? {
+        ServiceState::Running => Ok(()),
+        state => Err(format!(
+            "the service did not start (state {state:?}). See {LOG_PATH}"
+        )),
+    }
+}
+
 /// Asks the service to stop and waits until it has stopped.
 fn stop(service: &Service) -> Result<(), String> {
     // A service that is starting takes no requests. Windows may have started
@@ -557,41 +734,18 @@ fn wait_for(
     }
 }
 
-/// Waits until the condition holds; returns whether it does.
-fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while !condition() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(STATE_POLL);
-    }
-    true
-}
-
-/// Copies a program unless source and target are the same file, which
-/// happens when the installed `stopinet.exe` runs `install` again.
-fn copy_program(source: &Path, target: &Path) -> Result<(), String> {
-    let same = match (source.canonicalize(), target.canonicalize()) {
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
-    };
-    if !same {
-        fs::copy(source, target).map_err(|e| {
-            format!(
-                "cannot copy {} to {}: {e}",
-                source.display(),
-                target.display()
-            )
-        })?;
     }
-    Ok(())
 }
 
 /// Closes the running tray icons and waits until their program can be
-/// replaced or deleted.
-fn close_tray(program: &Path) -> Result<(), String> {
-    let asked = tray::close_running();
+/// replaced or deleted. `closed` says whether there was one, also after an
+/// error.
+fn close_tray(program: &Path, closed: &mut bool) -> Result<(), String> {
+    *closed = tray::close_running() > 0;
     let deadline = Instant::now() + TRAY_CLOSE_TIMEOUT;
     while in_use(program) {
         if Instant::now() >= deadline {
@@ -603,7 +757,7 @@ fn close_tray(program: &Path) -> Result<(), String> {
         }
         thread::sleep(STATE_POLL);
     }
-    if asked > 0 {
+    if *closed {
         println!("tray icon closed");
     }
     Ok(())
@@ -683,19 +837,40 @@ fn scm_error(what: &str, error: &windows_service::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_service::service::ServiceStartType;
+
+    fn info(session_only: bool) -> ServiceInfo {
+        service_info(Registration::new(session_only))
+    }
+
+    #[test]
+    fn a_crashed_service_is_on_unless_panic_switched_it_off() {
+        use ServiceExitCode::{ServiceSpecific, Win32};
+        // The codes after a crash and after an error of the service.
+        for failure in [Win32(1067), ServiceSpecific(1)] {
+            assert!(is_on(ServiceState::Stopped, &failure, false));
+            assert!(!is_on(ServiceState::Stopped, &failure, true));
+        }
+        for asked in [NO_ERROR, ERROR_SERVICE_NEVER_STARTED] {
+            assert!(!is_on(ServiceState::Stopped, &Win32(asked), false));
+        }
+        for state in [ServiceState::Running, ServiceState::StartPending] {
+            assert!(is_on(state, &Win32(NO_ERROR), false));
+        }
+    }
 
     #[test]
     fn session_only_is_a_launch_argument() {
-        assert!(service_info(false).launch_arguments.is_empty());
+        assert!(info(false).launch_arguments.is_empty());
         assert_eq!(
-            service_info(true).launch_arguments,
+            info(true).launch_arguments,
             vec![OsString::from(SESSION_ONLY_ARG)]
         );
     }
 
     #[test]
     fn service_waits_for_the_filtering_engine() {
-        let info = service_info(false);
+        let info = info(false);
         assert_eq!(info.start_type, ServiceStartType::AutoStart);
         assert!(matches!(
             info.dependencies.as_slice(),
@@ -719,11 +894,7 @@ mod tests {
 
     #[test]
     fn programs_are_installed_where_only_admins_write() {
-        assert!(
-            service_info(false)
-                .executable_path
-                .starts_with(r"C:\Program Files")
-        );
+        assert!(info(false).executable_path.starts_with(r"C:\Program Files"));
         assert!(Path::new(DEFAULT_PATH).starts_with(DATA_DIR));
     }
 }

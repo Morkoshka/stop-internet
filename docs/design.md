@@ -547,11 +547,28 @@ install` and `stopinet uninstall`.
 - **Install and upgrade.** After the "Ready" page Setup extracts the three
   programs into its temporary folder and runs `stopinet install` from
   there, without a window. That closes the running icons, stops the
-  service, copies the programs to `C:\Program Files\stop-internet`,
+  service, puts the programs into `C:\Program Files\stop-internet`,
   registers and starts the service and starts the icon without elevation.
   While the service is stopped, the baseline keeps blocking. If `install`
   fails, Setup stops with its output and adds nothing of its own; the setup
   log in `%TEMP%` has the output as well.
+- **A failed update.** `install` first writes the new programs and the new
+  configuration next to the installed ones (`*.install-new`) with copies of
+  the installed ones (`*.install-old`), while the service still runs. After
+  the service has stopped it only renames, so every file is the old one or
+  the new one at any moment, also after a power cut. If a step fails, the
+  start of the new version included, `install` stops the new version, puts
+  the programs, the configuration and the registration of the service back
+  and starts the earlier version and the icon. A service that was off, for
+  example after `stopinet panic`, stays off, and the filters of the new
+  version are removed again if there were none before. There is one
+  exception: if the switch to session-only mode has already removed the
+  baseline of a stopped service, the service is started, because only it can
+  bring the baseline back. A first installation that fails leaves nothing
+  except the log. The error says what failed, whether the earlier version is
+  back, and names `stopinet panic` if something could not be put back. If
+  `install` itself is ended halfway, the service stays stopped and the
+  baseline keeps blocking until Windows restarts or `install` runs again.
 - **Configuration.** An installed configuration is kept. Without one, Setup
   installs the example for Happ, and first warns if `happd.exe` is not where
   the example expects it: with another VPN client that configuration blocks
@@ -650,7 +667,8 @@ install` and `stopinet uninstall`.
 - Unit tests cover the configuration, the policy invariants, the filter
   plan (including "the persistent part is the same in every state"), the
   tunnel observation, the event loop of the service and what it does when
-  a WFP call fails or filters disappear, the mode selection
+  a WFP call fails or filters disappear, an installation in which every step
+  fails in turn, the mode selection
   with its timer and resets, the pipe protocol, a round trip over a real
   named pipe, the icons and menu of the tray, and how it reads the system
   proxy and picks the mode from it. They run in CI.
