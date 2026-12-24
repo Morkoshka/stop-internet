@@ -17,10 +17,10 @@ use std::str::FromStr;
 
 use crate::config::Config;
 
-/// Process of the Windows DNS client: the DNS Client service runs in
-/// `svchost.exe` and sends the queries of all programs that use the system
-/// resolver.
-pub const SYSTEM_DNS_APP: &str = r"C:\Windows\System32\svchost.exe";
+/// Process of the Windows services that need rules of their own: the DHCP
+/// client, and the DNS client, which sends the queries of all programs that
+/// use the system resolver.
+pub const SYSTEM_SERVICES_APP: &str = r"C:\Windows\System32\svchost.exe";
 
 /// Protection mode selected by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,7 +138,10 @@ pub enum Matcher {
     All,
     /// The loopback interface.
     Loopback,
-    /// DHCPv4 (UDP 68 to 67) and DHCPv6 (UDP 546 to 547).
+    /// DHCPv4 (UDP 68 to 67) and DHCPv6 (UDP 546 to 547) of the Windows DHCP
+    /// client, [`SYSTEM_SERVICES_APP`]. It may send only to addresses where a
+    /// DHCP server can be: broadcast or multicast, the local networks and the
+    /// shared address space of providers.
     Dhcp,
     /// IPv6 neighbor discovery: ICMPv6 types 133 to 137.
     NeighborDiscovery,
@@ -157,7 +160,7 @@ pub enum Matcher {
     /// Private, link-local and multicast ranges, except DNS.
     Lan,
     /// Outbound DNS queries (remote port 53, UDP and TCP) of the Windows
-    /// DNS client, [`SYSTEM_DNS_APP`]. It resolves names for every program
+    /// DNS client, [`SYSTEM_SERVICES_APP`]. It resolves names for every program
     /// that uses the system resolver.
     SystemDns,
 }
@@ -293,7 +296,7 @@ impl fmt::Display for Matcher {
         match self {
             Self::All => f.write_str("all traffic"),
             Self::Loopback => f.write_str("loopback"),
-            Self::Dhcp => f.write_str("DHCP and DHCPv6"),
+            Self::Dhcp => f.write_str("DHCP and DHCPv6 (svchost.exe)"),
             Self::NeighborDiscovery => f.write_str("IPv6 neighbor discovery"),
             Self::TunnelInterface(name) => write!(f, "tunnel adapter \"{name}\""),
             Self::TunnelAddressElsewhere(name) => {

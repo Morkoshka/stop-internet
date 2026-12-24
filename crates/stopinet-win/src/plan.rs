@@ -7,7 +7,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use stopinet_core::policy::{Action, Matcher, Policy, Rule, SYSTEM_DNS_APP, Scope};
+use stopinet_core::policy::{Action, Matcher, Policy, Rule, SYSTEM_SERVICES_APP, Scope};
 
 /// `FWP_CONDITION_FLAG_IS_LOOPBACK`.
 pub const LOOPBACK_FLAG: u32 = 0x1;
@@ -33,6 +33,26 @@ const LAN_V6: [([u8; 16], u8); 3] = [
     ([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
 ];
 
+/// Where the DHCP client may send over IPv4: broadcast, the private and
+/// link-local ranges, and the shared address space of providers with
+/// carrier-grade NAT (RFC 6598). A lease from a server with a public address
+/// is renewed by broadcast.
+const DHCP_SERVERS_V4: [([u8; 4], u8); 6] = [
+    ([255, 255, 255, 255], 32),
+    ([10, 0, 0, 0], 8),
+    ([172, 16, 0, 0], 12),
+    ([192, 168, 0, 0], 16),
+    ([169, 254, 0, 0], 16),
+    ([100, 64, 0, 0], 10),
+];
+
+/// Where the DHCPv6 client may send: all servers and relays on the link
+/// (`ff02::1:2`) and link-local addresses.
+const DHCP_SERVERS_V6: [([u8; 16], u8); 2] = [
+    ([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2], 128),
+    ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10),
+];
+
 /// WFP layer a filter is attached to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layer {
@@ -56,7 +76,6 @@ pub enum Layer {
 }
 
 impl Layer {
-    const ALE_V4: [Self; 2] = [Self::ConnectV4, Self::RecvAcceptV4];
     const ALE_V6: [Self; 2] = [Self::ConnectV6, Self::RecvAcceptV6];
     const ALE: [Self; 4] = [
         Self::ConnectV4,
@@ -285,10 +304,7 @@ impl Plan {
                     value: Value::U32(LOOPBACK_FLAG),
                 }]
             }),
-            Matcher::Dhcp => {
-                add(&Layer::ALE_V4, &|_| udp_ports(68, 67));
-                add(&Layer::ALE_V6, &|_| udp_ports(546, 547));
-            }
+            Matcher::Dhcp => add(&Layer::ALE, &dhcp_conditions),
             Matcher::NeighborDiscovery => add(&Layer::ALE_V6, &|_| {
                 vec![
                     Condition::equal(Field::Protocol, Value::U8(PROTOCOL_ICMPV6)),
@@ -336,7 +352,7 @@ impl Plan {
             // Outbound only: answers come back on the same flow.
             Matcher::SystemDns => add(&[Layer::ConnectV4, Layer::ConnectV6], &|_| {
                 vec![
-                    Condition::equal(Field::AppId, Value::AppPath(SYSTEM_DNS_APP.into())),
+                    Condition::equal(Field::AppId, Value::AppPath(SYSTEM_SERVICES_APP.into())),
                     Condition::equal(Field::RemotePort, Value::U16(DNS_PORT)),
                 ]
             }),
@@ -369,26 +385,39 @@ fn tunnel_address_conditions(layer: Layer, luid: u64, addresses: &[IpAddr]) -> V
     conditions
 }
 
-fn udp_ports(local: u16, remote: u16) -> Vec<Condition> {
-    vec![
+/// The DHCP client of Windows. What it sends is limited to the addresses of
+/// possible servers. The answer to a broadcast comes from the address of the
+/// server, which is public on a computer connected to the provider without a
+/// router, so the inbound rule goes by the program and the ports alone.
+fn dhcp_conditions(layer: Layer) -> Vec<Condition> {
+    let (local, remote) = if layer.is_v6() { (546, 547) } else { (68, 67) };
+    let mut conditions = vec![
+        Condition::equal(Field::AppId, Value::AppPath(SYSTEM_SERVICES_APP.into())),
         Condition::equal(Field::Protocol, Value::U8(PROTOCOL_UDP)),
         Condition::equal(Field::LocalPort, Value::U16(local)),
         Condition::equal(Field::RemotePort, Value::U16(remote)),
-    ]
+    ];
+    if matches!(layer, Layer::ConnectV4 | Layer::ConnectV6) {
+        conditions.extend(remote_in(layer, &DHCP_SERVERS_V4, &DHCP_SERVERS_V6));
+    }
+    conditions
+}
+
+/// The remote address is in one of the ranges of the layer's family.
+fn remote_in(layer: Layer, v4: &[([u8; 4], u8)], v6: &[([u8; 16], u8)]) -> Vec<Condition> {
+    let ranges: Vec<Value> = if layer.is_v6() {
+        v6.iter().map(|&(a, len)| Value::V6Prefix(a, len)).collect()
+    } else {
+        v4.iter().map(|&(a, len)| Value::V4Prefix(a, len)).collect()
+    };
+    ranges
+        .into_iter()
+        .map(|range| Condition::equal(Field::RemoteAddress, range))
+        .collect()
 }
 
 fn lan_conditions(layer: Layer) -> Vec<Condition> {
-    let mut conditions: Vec<Condition> = if layer.is_v6() {
-        LAN_V6
-            .iter()
-            .map(|&(addr, len)| Condition::equal(Field::RemoteAddress, Value::V6Prefix(addr, len)))
-            .collect()
-    } else {
-        LAN_V4
-            .iter()
-            .map(|&(addr, len)| Condition::equal(Field::RemoteAddress, Value::V4Prefix(addr, len)))
-            .collect()
-    };
+    let mut conditions = remote_in(layer, &LAN_V4, &LAN_V6);
     conditions.push(Condition {
         field: Field::RemotePort,
         kind: MatchKind::NotEqual,
@@ -467,6 +496,25 @@ allow_lan = {allow_lan}
         plan.filters
             .iter()
             .filter(|f| f.conditions.iter().any(|c| c.field == field))
+            .collect()
+    }
+
+    /// Filters of the rule with this text in its name.
+    fn named<'a>(plan: &'a Plan, rule: &str) -> Vec<&'a FilterSpec> {
+        plan.filters
+            .iter()
+            .filter(|f| f.name.contains(rule))
+            .collect()
+    }
+
+    /// Values a filter accepts for a field, compared for equality.
+    fn values(filter: &FilterSpec, field: Field) -> Vec<&Value> {
+        filter
+            .conditions
+            .iter()
+            .filter(|c| c.field == field)
+            .inspect(|c| assert_eq!(c.kind, MatchKind::Equal, "{filter:?}"))
+            .map(|c| &c.value)
             .collect()
     }
 
@@ -624,12 +672,90 @@ allow_lan = {allow_lan}
     #[test]
     fn apps_are_matched_by_path_on_ale_layers() {
         let plan = plan(Mode::TunnelOnly, TunnelState::Down, Environment::default());
-        let apps = with_field(&plan, Field::AppId);
+        let game = PathBuf::from(r"C:\games\game.exe");
+        let apps = named(&plan, "permit app ");
         assert_eq!(apps.len(), 4);
-        assert!(
-            apps.iter()
-                .all(|f| f.app_path() == Some(&PathBuf::from(r"C:\games\game.exe")))
+        for filter in &apps {
+            assert!(Layer::ALE.contains(&filter.layer), "{filter:?}");
+            let by_path = Condition::equal(Field::AppId, Value::AppPath(game.clone()));
+            assert_eq!(filter.conditions, [by_path]);
+        }
+        // Besides the apps only DHCP goes by the program.
+        assert_eq!(
+            with_field(&plan, Field::AppId).len(),
+            apps.len() + named(&plan, "DHCP").len()
         );
+    }
+
+    #[test]
+    fn dhcp_is_open_to_the_windows_client_only() {
+        let config = config(true);
+        for mode in Mode::ALL {
+            for state in TunnelState::ALL {
+                let plan = Plan::build(&Policy::build(&config, mode, state), &up());
+                let dhcp = named(&plan, "DHCP");
+                let layers: Vec<Layer> = dhcp.iter().map(|f| f.layer).collect();
+                assert_eq!(layers, Layer::ALE, "{mode:?} / {state:?}");
+                for filter in dhcp {
+                    assert_eq!(filter.action, Action::Permit);
+                    assert_eq!(filter.scope, Scope::Persistent);
+                    assert_eq!(filter.app_path(), Some(&SYSTEM_SERVICES_APP.into()));
+                    let (local, remote) = if filter.layer.is_v6() {
+                        (546, 547)
+                    } else {
+                        (68, 67)
+                    };
+                    assert_eq!(values(filter, Field::Protocol), [&Value::U8(PROTOCOL_UDP)]);
+                    assert_eq!(values(filter, Field::LocalPort), [&Value::U16(local)]);
+                    assert_eq!(values(filter, Field::RemotePort), [&Value::U16(remote)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dhcp_goes_out_only_to_where_a_server_can_be() {
+        let plan = plan(Mode::TunnelOnly, TunnelState::Down, Environment::default());
+        let dhcp = named(&plan, "DHCP");
+        let addresses = |layer: Layer| {
+            let filter = dhcp.iter().find(|f| f.layer == layer).unwrap();
+            values(filter, Field::RemoteAddress)
+        };
+        assert_eq!(
+            addresses(Layer::ConnectV4),
+            [
+                &Value::V4Prefix([255, 255, 255, 255], 32),
+                &Value::V4Prefix([10, 0, 0, 0], 8),
+                &Value::V4Prefix([172, 16, 0, 0], 12),
+                &Value::V4Prefix([192, 168, 0, 0], 16),
+                &Value::V4Prefix([169, 254, 0, 0], 16),
+                &Value::V4Prefix([100, 64, 0, 0], 10),
+            ]
+        );
+        let all_servers = "ff02::1:2".parse::<std::net::Ipv6Addr>().unwrap();
+        let link_local = "fe80::".parse::<std::net::Ipv6Addr>().unwrap();
+        assert_eq!(
+            addresses(Layer::ConnectV6),
+            [
+                &Value::V6Prefix(all_servers.octets(), 128),
+                &Value::V6Prefix(link_local.octets(), 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn dhcp_answers_are_accepted_from_any_server() {
+        // Without a router the server of the provider has a public address,
+        // and its answer to a broadcast is a connection of its own.
+        let plan = plan(Mode::TunnelOnly, TunnelState::Down, Environment::default());
+        let inbound: Vec<_> = named(&plan, "DHCP")
+            .into_iter()
+            .filter(|f| matches!(f.layer, Layer::RecvAcceptV4 | Layer::RecvAcceptV6))
+            .collect();
+        assert_eq!(inbound.len(), 2);
+        for filter in inbound {
+            assert!(values(filter, Field::RemoteAddress).is_empty());
+        }
     }
 
     #[test]
@@ -683,21 +809,18 @@ allow_lan = {allow_lan}
     #[test]
     fn proxy_mode_lets_the_dns_client_send_queries_out() {
         let proxy = plan(Mode::Proxy, TunnelState::Down, Environment::default());
+        let to_dns = Condition::equal(Field::RemotePort, Value::U16(DNS_PORT));
         let dns: Vec<_> = proxy
             .filters
             .iter()
-            .filter(|f| f.app_path() == Some(&PathBuf::from(SYSTEM_DNS_APP)))
+            .filter(|f| f.conditions.contains(&to_dns))
             .collect();
         assert_eq!(dns.len(), 2);
         for filter in &dns {
+            assert_eq!(filter.app_path(), Some(&SYSTEM_SERVICES_APP.into()));
             assert!(matches!(filter.layer, Layer::ConnectV4 | Layer::ConnectV6));
             assert_eq!(filter.action, Action::Permit);
             assert_eq!(filter.scope, Scope::Session);
-            assert!(
-                filter
-                    .conditions
-                    .contains(&Condition::equal(Field::RemotePort, Value::U16(DNS_PORT)))
-            );
         }
 
         let tunnel = plan(Mode::TunnelOnly, TunnelState::Down, Environment::default());
@@ -705,7 +828,16 @@ allow_lan = {allow_lan}
             tunnel
                 .filters
                 .iter()
-                .all(|f| f.app_path() != Some(&PathBuf::from(SYSTEM_DNS_APP)))
+                .all(|f| !f.conditions.contains(&to_dns))
+        );
+        // The program itself appears there for DHCP alone.
+        let system: PathBuf = SYSTEM_SERVICES_APP.into();
+        assert!(
+            tunnel
+                .filters
+                .iter()
+                .filter(|f| f.app_path() == Some(&system))
+                .all(|f| f.name.contains("DHCP"))
         );
     }
 
@@ -713,9 +845,10 @@ allow_lan = {allow_lan}
     fn lan_excludes_dns() {
         let policy = Policy::build(&config(true), Mode::TunnelOnly, TunnelState::Down);
         let plan = Plan::build(&policy, &Environment::default());
-        let lan = with_field(&plan, Field::RemoteAddress);
+        let lan = named(&plan, "local network");
         assert_eq!(lan.len(), 4);
         for filter in lan {
+            assert!(!values(filter, Field::RemoteAddress).is_empty());
             assert!(filter.conditions.contains(&Condition {
                 field: Field::RemotePort,
                 kind: MatchKind::NotEqual,

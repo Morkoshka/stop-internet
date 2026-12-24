@@ -1,9 +1,10 @@
 //! The firewall: keeps the filters of the current plan in the Base Filtering
 //! Engine and replaces them atomically when the plan changes.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
+use stopinet_core::policy::SYSTEM_SERVICES_APP;
 use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_SUBLAYER_NOT_FOUND};
 
 use crate::plan::{FilterSpec, Plan};
@@ -100,18 +101,45 @@ impl Firewall {
 /// Executables that cannot be resolved, usually because the file does not
 /// exist, are reported and their filters are left out by [`add_filters`].
 pub(crate) fn resolve_apps(filters: &[FilterSpec]) -> (AppIds, Vec<String>) {
+    resolve_with(filters, AppId::for_path)
+}
+
+fn resolve_with<T>(
+    filters: &[FilterSpec],
+    look_up: impl Fn(&Path) -> Result<T, WfpError>,
+) -> (HashMap<PathBuf, T>, Vec<String>) {
     let paths: BTreeSet<&PathBuf> = filters.iter().filter_map(|f| f.app_path()).collect();
-    let mut apps = AppIds::new();
+    let mut apps = HashMap::new();
     let mut warnings = Vec::new();
     for path in paths {
-        match AppId::for_path(path) {
+        match look_up(path) {
             Ok(id) => {
                 apps.insert(path.clone(), id);
             }
-            Err(error) => warnings.push(format!("app {} skipped: {error}", file_name(path))),
+            Err(error) => warnings.push(format!(
+                "app {} skipped: {error}{}",
+                file_name(path),
+                lost_rules(filters, path)
+            )),
         }
     }
     (apps, warnings)
+}
+
+/// What stops working without the process of the Windows services. An app of
+/// the configuration has one rule, named after itself, but here the name of
+/// the program does not tell that the computer gets no address any more.
+fn lost_rules(filters: &[FilterSpec], path: &Path) -> String {
+    if path != Path::new(SYSTEM_SERVICES_APP) {
+        return String::new();
+    }
+    let rules: BTreeSet<&str> = filters
+        .iter()
+        .filter(|f| f.app_path().is_some_and(|app| app == path))
+        .map(|f| f.name.as_str())
+        .collect();
+    let rules: Vec<&str> = rules.into_iter().collect();
+    format!("; missing without it: {}", rules.join(", "))
 }
 
 /// Adds the filters whose executables are resolved and returns their ids.
@@ -132,9 +160,75 @@ pub(crate) fn add_filters(
 }
 
 /// Only the file name, so that messages do not reveal user folders.
-fn file_name(path: &std::path::Path) -> String {
+fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use stopinet_core::config::Config;
+    use stopinet_core::policy::{Mode, Policy, TunnelState};
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+    use super::*;
+    use crate::plan::Environment;
+
+    fn filters() -> Vec<FilterSpec> {
+        let config = Config::from_toml(
+            r#"
+[tunnel]
+adapter_name = "vpn-tun"
+driver = "Wintun"
+
+[client]
+tunnel_apps = ['C:\vpn\daemon.exe']
+
+[direct]
+apps = ['C:\Users\someone\game.exe']
+"#,
+        )
+        .unwrap();
+        let policy = Policy::build(&config, Mode::Proxy, TunnelState::Down);
+        Plan::build(&policy, &Environment::default()).filters
+    }
+
+    fn not_found<T>(_: &Path) -> Result<T, WfpError> {
+        Err(WfpError {
+            operation: "FwpmGetAppIdFromFileName0",
+            code: ERROR_FILE_NOT_FOUND,
+        })
+    }
+
+    #[test]
+    fn a_missing_app_is_skipped_without_its_folder() {
+        let (apps, warnings) = resolve_with(&filters(), |path| {
+            if path.ends_with("game.exe") {
+                not_found(path)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(apps.len(), 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("app game.exe skipped: "));
+        assert!(!warnings[0].contains("someone"), "{warnings:?}");
+        assert!(!warnings[0].contains("missing without it"), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_log_says_what_is_missing_without_the_windows_services() {
+        let (apps, warnings) = resolve_with::<()>(&filters(), not_found);
+        assert!(apps.is_empty());
+        let system: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.starts_with("app svchost.exe skipped"))
+            .collect();
+        assert_eq!(system.len(), 1, "{warnings:?}");
+        assert!(system[0].contains("permit DHCP and DHCPv6"), "{system:?}");
+        assert!(system[0].contains("permit Windows DNS client"));
+        assert!(!warnings.iter().any(|w| w.contains("someone")));
+    }
 }

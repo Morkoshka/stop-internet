@@ -140,7 +140,7 @@ mode and state without touching the system.
 | 5 | permit proxy core (`xray.exe`) | session | proxy mode |
 | 6 | permit DNS queries of the Windows DNS client (`svchost.exe`, remote port 53, outbound) | session | proxy mode, tunnel down |
 | 7 | permit loopback | persistent | always |
-| 8 | permit DHCP and DHCPv6 | persistent | always |
+| 8 | permit DHCP and DHCPv6 of the Windows DHCP client (`svchost.exe`) | persistent | always |
 | 9 | permit IPv6 neighbor discovery | persistent | always |
 | 10 | permit apps from the `direct` list | persistent | always |
 | 11 | permit local network, DNS excluded | persistent | if `allow_lan` |
@@ -177,13 +177,21 @@ every mode and state.
 | Matcher | WFP condition |
 |---|---|
 | Loopback | `FWPM_CONDITION_FLAGS` has `FWP_CONDITION_FLAG_IS_LOOPBACK` |
-| DHCP | UDP, local port 68 / remote 67, local 546 / remote 547 |
+| DHCP | `svchost.exe`, UDP, local port 68 / remote 67, local 546 / remote 547. Outbound only to 255.255.255.255, the private and link-local ranges and 100.64.0.0/10; for DHCPv6 to `ff02::1:2` and `fe80::/10` |
 | Neighbor discovery | ICMPv6 type 133 to 137 |
 | Tunnel adapter | `FWPM_CONDITION_IP_LOCAL_INTERFACE` equals the adapter LUID |
 | Tunnel addresses on other interfaces | `FWPM_CONDITION_IP_LOCAL_ADDRESS` is an address of the adapter, `FWPM_CONDITION_IP_LOCAL_INTERFACE` is not its LUID, `FWPM_CONDITION_FLAGS` without `FWP_CONDITION_FLAG_IS_LOOPBACK` |
 | App | `FWPM_CONDITION_ALE_APP_ID` from `FwpmGetAppIdFromFileName0` |
 | Local network | `FWPM_CONDITION_IP_REMOTE_ADDRESS` in private, link-local and multicast ranges, remote port not 53 |
 
+- DHCP needs no address where a server cannot be. The shared address space
+  of providers, 100.64.0.0/10, is there for computers behind carrier-grade
+  NAT. Inbound the remote address is open: the answer to a broadcast comes
+  from the address of the server, and a computer connected to the provider
+  without a router may have one with a public address. Windows cannot renew
+  such a lease at that address directly; later it asks by broadcast, which
+  is permitted. If `svchost.exe` cannot be found, the service log names the
+  rules that are missing.
 - Session rules live in a dynamic WFP session of the service and vanish with
   it. Persistent rules use `FWPM_FILTER_FLAG_PERSISTENT`; boot-time copies
   (`FWPM_FILTER_FLAG_BOOTTIME`) cover the time before the Base Filtering
