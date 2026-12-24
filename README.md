@@ -197,8 +197,9 @@ with 6), an elevated PowerShell for everything that installs.
    ```
 
    The wizard speaks Russian or English, like Windows. "Trial mode" on its
-   tasks page keeps nothing persistent, so a stop of the service leaves the
-   machine as it was; run the installer again without it for the
+   tasks page keeps nothing persistent: whenever the service is not running,
+   also after a crash and while Windows starts, the network is open,
+   although the icon is red. Run the installer again without it for the
    persistent baseline. Without `/CONFIG` the installer keeps the installed
    configuration, or installs the example for Happ.
 
