@@ -721,6 +721,17 @@ install` and `stopinet uninstall`.
   cable, sleep and wake, reboot, kill the service, IPv6, DNS, UDP and QUIC,
   an excluded app before and after the tunnel drops. A capture of normal
   internet comes first and proves that the capture sees the wire.
+- What the service does on a real Windows is also tested on machines of
+  GitHub that are thrown away afterwards
+  ([`tools/system-test.ps1`](../tools/system-test.ps1), started by hand or
+  by a push to the branch `system-tests`). The script installs
+  stop-internet and looks from the outside whether the network is closed: a
+  copy of `curl.exe` with a rule of its own has to get through, another copy
+  must not. It covers trial mode and the baseline, a crash, `panic` in the
+  pause after it, a failing update, `remove-filters.ps1` and uninstall. It
+  cannot cover Happ and a real tunnel, a reboot, sleep and the look of the
+  icon; those stay on the checklist. The script refuses to run anywhere
+  else, because it closes the network.
 - New rules are tried with `stopinet trial` first: session filters that
   roll back after a timeout. The service is tested in session-only mode
   before the persistent baseline, and `stopinet panic` is checked right after

@@ -5,6 +5,9 @@ English | [Русский](testing.ru.md)
 Everything that installs filters or services is tested by hand on a real
 machine. Unit tests cover the logic; these steps cover what only Windows can
 show. Each step says what it changes, how to undo it and what to expect.
+Some of the steps also run on machines of GitHub
+([`tools/system-test.ps1`](../tools/system-test.ps1)): A1, A2, A4, A5, A8,
+B1, B2, B4, B9, C4, E13, E14 and E15.
 
 This page covers the Windows service (roadmap step 4), the tray icon with
 mode switching and the automatic choice of the mode (step 5), the
