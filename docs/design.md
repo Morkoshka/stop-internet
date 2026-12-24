@@ -534,7 +534,8 @@ Limits:
   the folder, or if a program still holds something open that belonged to
   another account. After such an error the earlier owners are put back, so
   that the next try finds the same. If only a later step fails, the warnings
-  below have been printed and do not come again. Once the new configuration is
+  below have been printed and do not come again; with `--config` the one about
+  the kept configuration is not printed at all. Once the new configuration is
   written next to the installed one, it checks the folder again. If the
   configuration that is kept could be changed by an ordinary program until
   then, `install` prints a warning with its path. One gap is left: Windows
