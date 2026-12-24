@@ -5,11 +5,12 @@ Builds the installer: target\installer\stop-internet-<version>-setup.exe.
 .DESCRIPTION
 Builds the release programs with cargo and checks that they need no
 Visual C++ package, writes the icon of Setup to target\icon\stop-internet.ico,
-then compiles installer\stop-internet.iss with Inno Setup 6.4 or later. The version comes from Cargo.toml.
+then compiles installer\stop-internet.iss with Inno Setup 6.4 or later,
+7 included. The version comes from Cargo.toml.
 
 It writes only into target\ and changes nothing on the system. ISCC.exe is
-taken from PATH, from $env:ISCC or from the usual install folders of
-Inno Setup 6 (winget installs it for the user or for the machine).
+taken from $env:ISCC, from PATH or from the usual install folders of
+Inno Setup 6 and 7 (winget installs it for the user or for the machine).
 
 .PARAMETER SkipBuild
 Use the programs already in target\release, for example in CI after
@@ -34,15 +35,17 @@ function Find-Iscc {
     }
     $onPath = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
     if ($onPath) { return $onPath.Source }
-    $candidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    foreach ($name in 'Inno Setup 6', 'Inno Setup 7') {
+        $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} "$name\ISCC.exe"),
+            (Join-Path $env:ProgramFiles "$name\ISCC.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\$name\ISCC.exe")
+        )
+        foreach ($candidate in $candidates) {
+            if (Test-Path -LiteralPath $candidate) { return $candidate }
+        }
     }
-    throw 'Inno Setup 6 not found. Install it (winget install --id JRSoftware.InnoSetup -e) or set $env:ISCC to ISCC.exe.'
+    throw 'Inno Setup 6 or 7 not found. Install it (winget install --id JRSoftware.InnoSetup -e) or set $env:ISCC to ISCC.exe.'
 }
 
 # The names of the libraries in the import table of a program (PE format).
