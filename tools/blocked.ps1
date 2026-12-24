@@ -22,7 +22,8 @@
     the user name and the computer name become <user> and <pc>. Private,
     loopback and link-local addresses are kept.
 
-    Run from an elevated PowerShell.
+    Run from an elevated PowerShell. The exit code is not 0 when there is no
+    report, for example because the event log could not be read.
 
 .PARAMETER Seconds
     How long to record, 10 to 600 seconds.
@@ -184,7 +185,20 @@ foreach ($id in $after.Keys) { $filters[$id] = $after[$id] }
 # --- report ------------------------------------------------------------------
 
 $filter = @{ LogName = 'Security'; Id = 5157; StartTime = $start }
-$events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue)
+# "No events" is an error of Get-WinEvent too. Its id, unlike its text, does
+# not depend on the display language. Any other error means that the log was
+# not read, which says nothing about blocked connections.
+$problems = $null
+try {
+    $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue -ErrorVariable problems)
+}
+catch { $problems = @($_) }
+$problems = @($problems | Where-Object { $_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*' })
+if ($problems) {
+    Write-Host "Cannot read the Security event log: $(Hide-Text $problems[0].Exception.Message)"
+    Write-Host 'No report: whether anything was blocked is unknown.'
+    exit 1
+}
 
 # Source is the local end and Destination the remote end, in both directions.
 $rows = foreach ($event in $events) {
