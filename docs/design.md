@@ -579,11 +579,23 @@ install` and `stopinet uninstall`.
   version are removed again if there were none before. There is one
   exception: if the switch to session-only mode has already removed the
   baseline of a stopped service, the service is started, because only it can
-  bring the baseline back. A first installation that fails leaves nothing
-  except the log. The error says what failed, whether the earlier version is
-  back, and names `stopinet panic` if something could not be put back. If
-  `install` itself is ended halfway, the service stays stopped and the
-  baseline keeps blocking until Windows restarts or `install` runs again.
+  bring the baseline back. From before the stop until the service runs, or
+  until the earlier version is back, Windows does not restart the service
+  after a crash: the restart would come seconds later and could switch on a
+  protection that was off. The error says what failed and whether the
+  earlier version is back. If something could not be put back, it names
+  `stopinet panic` for a blocked network and `stopinet status` for an open
+  one.
+- **What a failed installation leaves.** A first installation leaves nothing
+  except the log. If filters are left that block, the programs stay, because
+  it takes them to remove the filters. For the same reason the new programs
+  stay if those of a registered service were missing.
+- **An installation that is ended halfway.** If `install` itself is ended,
+  the service may stay stopped until Windows restarts or `install` runs
+  again. Until then the baseline keeps blocking, but without one, in
+  session-only mode or after the switch to it, the network is open. Windows
+  also does not restart the service after a crash until `install` has run to
+  its end.
 - **Configuration.** An installed configuration is kept. Without one, Setup
   installs the example for Happ, and first warns if `happd.exe` is not where
   the example expects it: with another VPN client that configuration blocks

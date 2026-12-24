@@ -30,7 +30,7 @@ use stopinet_win::{Lifetime, RemovalReport, observe_tunnel, panic_mark, tray};
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceConfig, ServiceDependency,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
-    ServiceInfo, ServiceState, ServiceType,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -186,6 +186,7 @@ fn look_before(service: Option<&Service>) -> Result<Before, String> {
         }),
         on: is_on(
             status.current_state,
+            config.start_type,
             &status.exit_code,
             panic_mark::is_left().unwrap_or(false),
         ),
@@ -194,13 +195,19 @@ fn look_before(service: Option<&Service>) -> Result<Before, String> {
 }
 
 /// Whether the service protects, or will again without being asked: after a
-/// crash Windows starts it once more, unless `panic` left its mark.
-fn is_on(state: ServiceState, exit_code: &ServiceExitCode, marked: bool) -> bool {
+/// crash Windows starts it once more, unless it is disabled or `panic` left
+/// its mark.
+fn is_on(
+    state: ServiceState,
+    start: ServiceStartType,
+    exit_code: &ServiceExitCode,
+    marked: bool,
+) -> bool {
     let ended_well = matches!(
         exit_code,
         ServiceExitCode::Win32(NO_ERROR | ERROR_SERVICE_NEVER_STARTED)
     );
-    state != ServiceState::Stopped || !(ended_well || marked)
+    state != ServiceState::Stopped || !(ended_well || marked || start == ServiceStartType::Disabled)
 }
 
 /// Whether somebody else may have written the configuration: the file or its
@@ -236,7 +243,8 @@ fn prepare(
     }
     fs::create_dir_all(INSTALL_DIR).map_err(|e| format!("cannot create {INSTALL_DIR}: {e}"))?;
     let mut programs = Vec::new();
-    for exe in [SERVICE_EXE, CLI_EXE, TRAY_EXE] {
+    // The tool first: whatever happens to the others, it can remove filters.
+    for exe in [CLI_EXE, SERVICE_EXE, TRAY_EXE] {
         let (source, target) = (source_dir.join(exe), Path::new(INSTALL_DIR).join(exe));
         // The installed `stopinet.exe` may run `install` again.
         if is_same_file(&source, &target) {
@@ -305,8 +313,10 @@ impl Machine for Windows {
         }
     }
 
-    fn stop(&mut self) -> Result<(), String> {
-        self.service.as_ref().map_or(Ok(()), stop)
+    fn restart_after_crash(&mut self, restart: bool) -> Result<(), String> {
+        self.service
+            .as_ref()
+            .map_or(Ok(()), |service| set_recovery(service, restart))
     }
 
     fn switch_off(&mut self) -> Result<(), String> {
@@ -333,7 +343,9 @@ impl Machine for Windows {
                 );
             }
         }
-        configure(self.service()?)
+        self.service()?
+            .set_description(DESCRIPTION)
+            .map_err(|e| scm_error("cannot set the description", &e))
     }
 
     fn unregister(&mut self) -> Result<(), String> {
@@ -614,13 +626,11 @@ fn service_info(registration: Registration) -> ServiceInfo {
     }
 }
 
-/// Description and recovery: restart after a crash and after a failed
+/// Whether Windows restarts the service after a crash and after a failed
 /// start, which the service reports with an error exit code.
-fn configure(service: &Service) -> Result<(), String> {
-    service
-        .set_description(DESCRIPTION)
-        .map_err(|e| scm_error("cannot set the description", &e))?;
-    let actions = RESTART_DELAYS
+fn set_recovery(service: &Service, restart: bool) -> Result<(), String> {
+    let delays: &[Duration] = if restart { &RESTART_DELAYS } else { &[] };
+    let actions = delays
         .iter()
         .map(|&delay| ServiceAction {
             action_type: ServiceActionType::Restart,
@@ -864,17 +874,19 @@ fn os_error(error: &windows_service::Error) -> Option<i32> {
 }
 
 fn scm_error(what: &str, error: &windows_service::Error) -> String {
-    if os_error(error) == Some(ERROR_ACCESS_DENIED) {
-        format!("{what}: administrator rights are needed, run this from an elevated terminal")
-    } else {
-        format!("{what}: {error}")
+    match error {
+        _ if os_error(error) == Some(ERROR_ACCESS_DENIED) => {
+            format!("{what}: administrator rights are needed, run this from an elevated terminal")
+        }
+        // The crate says only that a call failed.
+        windows_service::Error::Winapi(reason) => format!("{what}: {reason}"),
+        _ => format!("{what}: {error}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_service::service::ServiceStartType;
 
     fn info(session_only: bool) -> ServiceInfo {
         service_info(Registration::new(session_only))
@@ -883,16 +895,23 @@ mod tests {
     #[test]
     fn a_crashed_service_is_on_unless_panic_switched_it_off() {
         use ServiceExitCode::{ServiceSpecific, Win32};
+        use ServiceStartType::{AutoStart, Disabled};
+        use ServiceState::{Running, StartPending, Stopped};
         // The codes after a crash and after an error of the service.
         for failure in [Win32(1067), ServiceSpecific(1)] {
-            assert!(is_on(ServiceState::Stopped, &failure, false));
-            assert!(!is_on(ServiceState::Stopped, &failure, true));
+            assert!(is_on(Stopped, AutoStart, &failure, false));
+            assert!(!is_on(Stopped, AutoStart, &failure, true));
+            // Windows does not restart it, for example after
+            // `remove-filters.ps1`.
+            assert!(!is_on(Stopped, Disabled, &failure, false));
         }
         for asked in [NO_ERROR, ERROR_SERVICE_NEVER_STARTED] {
-            assert!(!is_on(ServiceState::Stopped, &Win32(asked), false));
+            assert!(!is_on(Stopped, AutoStart, &Win32(asked), false));
         }
-        for state in [ServiceState::Running, ServiceState::StartPending] {
-            assert!(is_on(state, &Win32(NO_ERROR), false));
+        for state in [Running, StartPending] {
+            for start in [AutoStart, Disabled] {
+                assert!(is_on(state, start, &Win32(NO_ERROR), false));
+            }
         }
     }
 

@@ -6,6 +6,10 @@
 //! the programs, the configuration, the service and whether it ran, the
 //! filters and the tray icon.
 //!
+//! All the while Windows does not restart the service after a crash: the
+//! restart would come seconds later, in the middle of the way back or after
+//! it, and switch on a protection that was off.
+//!
 //! What touches Windows is behind [`Machine`], so that the tests can fail
 //! every step.
 
@@ -22,9 +26,11 @@ pub(crate) trait Machine {
     fn close_tray(&mut self) -> Result<(), String>;
     /// Starts the tray icon if [`close_tray`](Self::close_tray) closed one.
     fn reopen_tray(&mut self);
-    /// Asks the service to stop, if there is one, and waits for it.
-    fn stop(&mut self) -> Result<(), String>;
-    /// Like [`stop`](Self::stop), but ends the process if it does not.
+    /// Sets whether Windows restarts the service, if there is one, after a
+    /// crash from now on.
+    fn restart_after_crash(&mut self, restart: bool) -> Result<(), String>;
+    /// Stops the service, if there is one. If it does not stop, ends its
+    /// process, which counts as a crash.
     fn switch_off(&mut self) -> Result<(), String>;
     /// Registers the service or changes its registration.
     fn register(&mut self, registration: Registration) -> Result<(), String>;
@@ -83,6 +89,8 @@ pub(crate) struct Installation<'a, M> {
 /// How far it got.
 #[derive(Debug, Default)]
 struct Progress {
+    /// Windows was told not to restart the service.
+    restarts_off: bool,
     /// The service was asked to stop.
     stopping: bool,
     registered: bool,
@@ -90,6 +98,8 @@ struct Progress {
     filters_removed: bool,
     /// The new version was started, so it may have installed filters.
     started: bool,
+    /// Windows was told to restart the new version.
+    restarts_on: bool,
 }
 
 impl<M: Machine> Installation<'_, M> {
@@ -117,14 +127,18 @@ impl<M: Machine> Installation<'_, M> {
         // Before the service stops, so that a failure here leaves the
         // protection as it was.
         self.machine.close_tray()?;
+        progress.restarts_off = true;
+        self.machine.restart_after_crash(false)?;
         progress.stopping = true;
-        self.machine.stop()?;
+        self.machine.switch_off()?;
         if self.programs.swap().is_err() {
-            // Windows may have restarted a service that had crashed.
-            self.machine.stop()?;
+            // Windows may have restarted a service that had crashed before.
+            self.machine.switch_off()?;
             self.programs.swap()?;
         }
-        println!("programs copied to {INSTALL_DIR}");
+        if !self.programs.is_empty() {
+            println!("programs copied to {INSTALL_DIR}");
+        }
 
         progress.registered = true;
         self.machine
@@ -153,13 +167,18 @@ impl<M: Machine> Installation<'_, M> {
         }
         self.machine.stay_off_after_crash(false);
         progress.started = true;
-        self.machine.start()
+        self.machine.start()?;
+        progress.restarts_on = true;
+        self.machine.restart_after_crash(true)
     }
 
     /// Takes back a first installation: nothing of it stays.
     fn remove(&mut self, progress: &Progress) -> String {
         let mut problems = Vec::new();
         if progress.registered {
+            if progress.restarts_on {
+                problems.extend(self.machine.restart_after_crash(false).err());
+            }
             problems.extend(self.machine.switch_off().err());
             problems.extend(self.machine.unregister().err());
         }
@@ -176,11 +195,13 @@ impl<M: Machine> Installation<'_, M> {
         if let Err(error) = filters {
             // It takes the programs to remove them.
             problems.push(error);
-            std::mem::take(&mut self.programs).finish();
-            return incomplete(
-                "The programs stay, so that the filters can be removed",
-                &problems,
-            );
+            let mut programs = std::mem::take(&mut self.programs);
+            let title = match programs.swap() {
+                Ok(()) => "The programs stay, so that the filters can be removed",
+                Err(_) => "Filters that block the internet are still there",
+            };
+            programs.finish();
+            return incomplete(title, &problems);
         }
         problems.extend(self.programs.undo());
         self.machine.reopen_tray();
@@ -200,20 +221,33 @@ impl<M: Machine> Installation<'_, M> {
         if !progress.stopping {
             let mut problems = self.config.undo();
             problems.extend(self.programs.undo());
+            if progress.restarts_off {
+                problems.extend(self.machine.restart_after_crash(true).err());
+            }
             self.machine.reopen_tray();
             return if problems.is_empty() {
                 "Nothing was changed.".into()
             } else {
-                incomplete("Something of the installation is left", &problems)
+                incomplete(
+                    "The service goes on as before, but not everything is",
+                    &problems,
+                )
             };
         }
 
         let mut problems = Vec::new();
-        // The new version may run, hang or be about to start again after a
-        // crash.
-        problems.extend(self.machine.switch_off().err());
-        problems.extend(self.config.undo());
-        problems.extend(self.programs.undo());
+        if progress.restarts_on {
+            problems.extend(self.machine.restart_after_crash(false).err());
+        }
+        // The new version may run or hang.
+        let switched_off = self.machine.switch_off();
+        let is_off = switched_off.is_ok();
+        problems.extend(switched_off.err());
+        // Without its programs the service blocked and nothing was there to
+        // open the network. That must not come back.
+        let all_existed = self.config.all_existed() && self.programs.all_existed();
+        problems.extend(self.config.undo_and_complete());
+        problems.extend(self.programs.undo_and_complete());
 
         // The baseline that session-only mode took away comes back only with
         // the service.
@@ -231,25 +265,44 @@ impl<M: Machine> Installation<'_, M> {
         if progress.started && (service.session_only || !(start || self.before.baseline)) {
             problems.extend(self.machine.remove_filters().err());
         }
-        self.machine.stay_off_after_crash(!start);
+        // A restart that Windows planned before the installation may still
+        // come. A service that could not be stopped goes on protecting.
+        self.machine.stay_off_after_crash(!start && is_off);
         if start {
             problems.extend(self.machine.start().err());
         }
         if !usual_start {
             problems.extend(self.machine.register(service).err());
         }
+        problems.extend(self.machine.restart_after_crash(true).err());
         self.machine.reopen_tray();
 
         if !problems.is_empty() {
-            incomplete(
-                "The earlier version could not be put back completely",
-                &problems,
-            )
-        } else if start {
-            "The earlier version is back and running.".into()
-        } else {
-            "The earlier version is back. The service is stopped, as it was before.".into()
+            return format!(
+                "{}\nIf it is not blocked, look at `stopinet status`: while the service does \
+                 not run, programs may reach the internet past the VPN.",
+                incomplete(
+                    "The earlier version could not be put back completely",
+                    &problems,
+                )
+            );
         }
+        let mut ending = match (all_existed, start) {
+            (true, true) => "The earlier version is back and running.".into(),
+            (true, false) => {
+                "The earlier version is back. The service is stopped, as it was before.".into()
+            }
+            (false, _) => format!(
+                "Everything is as it was before, except that files that were missing are there \
+                 now. The service is {}.",
+                if start { "running" } else { "stopped" }
+            ),
+        };
+        if !start && self.before.baseline {
+            ending += " Its filters block the internet, also as before: `stopinet panic` removes \
+                       them.";
+        }
+        ending
     }
 }
 
@@ -265,10 +318,14 @@ fn incomplete(title: &str, problems: &[String]) -> String {
 mod tests {
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
+    use std::thread;
 
     use super::*;
     use crate::files::Content;
     use crate::files::tests::TestFolder;
+
+    /// The call that stops the service. Before it nothing has changed.
+    const STOPPING: usize = 2;
 
     const PROGRAM: &str = "service.exe";
     const CONFIG: &str = "config.toml";
@@ -278,7 +335,8 @@ mod tests {
     enum Fault {
         /// Nothing happened.
         Refused,
-        /// It did its job all the same. For a start: the service hangs.
+        /// It did its job all the same. For a start: the service runs, but
+        /// says nothing.
         Done,
         /// For a start: the service crashed after it had installed its
         /// baseline. Otherwise like `Refused`.
@@ -294,6 +352,8 @@ mod tests {
         baseline: bool,
         /// The mark of `panic`.
         marked: bool,
+        /// Whether Windows restarts the service after a crash.
+        restarts: bool,
         tray: bool,
     }
 
@@ -301,6 +361,8 @@ mod tests {
         folder: &'a TestFolder,
         state: State,
         tray_closed: bool,
+        /// Windows is about to restart the service after a crash.
+        restart_planned: bool,
         calls: usize,
         faults: Vec<(usize, Fault)>,
     }
@@ -337,12 +399,14 @@ mod tests {
             self.state.tray |= self.tray_closed;
         }
 
-        fn stop(&mut self) -> Result<(), String> {
-            self.call(|fake| fake.state.running = None)
+        fn restart_after_crash(&mut self, restart: bool) -> Result<(), String> {
+            self.call(|fake| fake.state.restarts = restart && fake.state.service.is_some())
         }
 
         fn switch_off(&mut self) -> Result<(), String> {
-            self.stop()
+            // It may have to end the process, which counts as a crash.
+            self.restart_planned |= self.state.running.is_some() && self.state.restarts;
+            self.call(|fake| fake.state.running = None)
         }
 
         fn register(&mut self, registration: Registration) -> Result<(), String> {
@@ -350,7 +414,10 @@ mod tests {
         }
 
         fn unregister(&mut self) -> Result<(), String> {
-            self.call(|fake| fake.state.service = None)
+            self.call(|fake| {
+                fake.state.service = None;
+                fake.state.restarts = false;
+            })
         }
 
         fn start(&mut self) -> Result<(), String> {
@@ -361,10 +428,12 @@ mod tests {
             if service.session_only && self.state.baseline {
                 return Err("the baseline is in the way".into());
             }
+            let read =
+                |name| fs::read_to_string(self.folder.file(name)).map_err(|_| format!("no {name}"));
+            let version = format!("{}, {}", read(PROGRAM)?, read(CONFIG)?);
             let crashes = self.faults.contains(&(self.calls, Fault::Crashed));
-            let read = |name| fs::read_to_string(self.folder.file(name)).unwrap();
-            let version = format!("{}, {}", read(PROGRAM), read(CONFIG));
             self.state.baseline |= crashes && !service.session_only;
+            self.restart_planned |= crashes && self.state.restarts;
             self.call(|fake| {
                 fake.state.running = Some(version);
                 fake.state.baseline |= !service.session_only;
@@ -397,73 +466,98 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     struct Case {
         before: Before,
+        /// The service is registered, but somebody deleted its program.
+        missing: bool,
         session_only: bool,
     }
 
     fn cases() -> Vec<Case> {
         let before = [
-            // service, on, baseline
-            (None, false, false),
-            (None, false, true),
-            (Some(PERSISTENT), true, true),
+            // service, on, baseline, missing
+            (None, false, false, false),
+            (None, false, true, false),
+            (Some(PERSISTENT), true, true, false),
             // `Stop-Service`
-            (Some(PERSISTENT), false, true),
+            (Some(PERSISTENT), false, true, false),
             // `stopinet panic`
-            (Some(PERSISTENT), false, false),
-            (Some(SESSION_ONLY), true, false),
-            (Some(SESSION_ONLY), false, false),
+            (Some(PERSISTENT), false, false, false),
+            (Some(SESSION_ONLY), true, false, false),
+            (Some(SESSION_ONLY), false, false, false),
             // Disabled while it was running, and after `panic`
-            (Some(DISABLED), true, true),
-            (Some(DISABLED), false, false),
+            (Some(DISABLED), true, true, false),
+            (Some(DISABLED), false, false, false),
+            // It failed to start with Windows, or was stopped earlier.
+            (Some(PERSISTENT), true, true, true),
+            (Some(PERSISTENT), false, true, true),
+            (Some(PERSISTENT), false, false, true),
+            (Some(SESSION_ONLY), true, false, true),
         ];
         before
             .into_iter()
-            .flat_map(|(service, on, baseline)| {
+            .flat_map(|(service, on, baseline, missing)| {
                 [false, true].map(|session_only| Case {
                     before: Before {
                         service,
                         on,
                         baseline,
                     },
+                    missing,
                     session_only,
                 })
             })
             .collect()
     }
 
+    /// Checks all cases at the same time, each in a folder of its own.
+    fn for_each_case(name: &str, check: impl Fn(&TestFolder, Case) + Sync) {
+        thread::scope(|scope| {
+            for (number, case) in cases().into_iter().enumerate() {
+                let check = &check;
+                scope.spawn(move || check(&TestFolder::new(&format!("{name}-{number}")), case));
+            }
+        });
+    }
+
     /// Files with the names and contents of the version that is there.
     fn lay_out(folder: &TestFolder, case: Case) {
-        for (name, content) in folder.list() {
-            let _ = content;
+        for (name, _) in folder.list() {
             fs::remove_file(folder.file(&name)).unwrap();
         }
         if case.before.service.is_some() {
-            folder.write(PROGRAM, "old program");
             folder.write(CONFIG, "old config");
+            if !case.missing {
+                folder.write(PROGRAM, "old program");
+            }
         }
     }
 
     struct Outcome {
         result: Result<(), String>,
+        files_before: Vec<(String, String)>,
         initial: State,
         state: State,
         files: Vec<(String, String)>,
+        restart_planned: bool,
         calls: usize,
     }
 
     fn install(folder: &TestFolder, case: Case, faults: &[(usize, Fault)]) -> Outcome {
         lay_out(folder, case);
+        let files_before = folder.list();
+        let there = case.before.service.is_some() && !case.missing;
         let initial = State {
             service: case.before.service,
-            running: case.before.on.then(|| "old program, old config".into()),
+            running: (case.before.on && there).then(|| "old program, old config".into()),
             baseline: case.before.baseline,
             marked: false,
-            tray: case.before.service.is_some(),
+            restarts: case.before.service.is_some(),
+            tray: there,
         };
         let mut fake = Fake {
             folder,
             state: initial.clone(),
             tray_closed: false,
+            restart_planned: false,
             calls: 0,
             faults: faults.to_vec(),
         };
@@ -478,8 +572,10 @@ mod tests {
         .run();
         Outcome {
             result,
+            files_before,
             initial,
             files: folder.list(),
+            restart_planned: fake.restart_planned,
             calls: fake.calls,
             state: fake.state,
         }
@@ -494,9 +590,8 @@ mod tests {
 
     #[test]
     fn the_new_version_runs() {
-        let folder = TestFolder::new("install-success");
-        for case in cases() {
-            let outcome = install(&folder, case, &[]);
+        for_each_case("install-success", |folder, case| {
+            let outcome = install(folder, case, &[]);
             // A baseline without a service is not in the way of a normal
             // installation either.
             assert_eq!(outcome.result, Ok(()), "{case:?}");
@@ -507,23 +602,24 @@ mod tests {
                     running: Some("new program, new config".into()),
                     baseline: !case.session_only,
                     marked: false,
+                    restarts: true,
                     tray: false,
                 },
                 "{case:?}"
             );
+            assert!(!outcome.restart_planned, "{case:?}");
             assert_eq!(outcome.files, files("new program", "new config"));
-        }
+        });
     }
 
     #[test]
     fn after_any_failed_step_everything_is_as_before() {
-        let folder = TestFolder::new("install-one-fault");
-        for case in cases() {
-            let calls = install(&folder, case, &[]).calls;
-            assert!(calls >= 4, "{calls}");
+        for_each_case("install-one-fault", |folder, case| {
+            let calls = install(folder, case, &[]).calls;
+            assert!(calls >= 6, "{calls}");
             for call in 0..calls {
                 for fault in [Fault::Refused, Fault::Done, Fault::Crashed] {
-                    let outcome = install(&folder, case, &[(call, fault)]);
+                    let outcome = install(folder, case, &[(call, fault)]);
                     let context = format!("{case:?}, {fault:?} in call {call}");
                     let error = outcome.result.unwrap_err();
                     assert!(
@@ -533,13 +629,21 @@ mod tests {
                     let state = outcome.state;
                     assert_eq!(state.service, outcome.initial.service, "{context}");
                     assert_eq!(state.tray, outcome.initial.tray, "{context}");
+                    assert_eq!(state.restarts, outcome.initial.restarts, "{context}");
+                    assert!(!outcome.restart_planned, "{context}");
 
                     let Some(_) = case.before.service else {
                         assert_eq!(state.running, None, "{context}");
                         if state.baseline {
-                            // The leftover filters block as before.
+                            // The leftover filters block as before, and the
+                            // program that removes them is there.
                             assert!(case.before.baseline, "{context}");
                             assert!(error.contains("stopinet panic"), "{error}");
+                            assert_eq!(
+                                outcome.files,
+                                [(PROGRAM.into(), "new program".into())],
+                                "{context}"
+                            );
                         } else {
                             assert_eq!(outcome.files, [], "{context}");
                             assert_eq!(
@@ -551,37 +655,53 @@ mod tests {
                         continue;
                     };
                     assert_eq!(state.baseline, outcome.initial.baseline, "{context}");
-                    assert!(!error.contains("stopinet panic"), "{error}");
+                    if call < STOPPING {
+                        assert!(error.ends_with("\nNothing was changed."), "{error}");
+                        assert_eq!(state.running, outcome.initial.running, "{context}");
+                        assert_eq!(outcome.files, outcome.files_before, "{context}");
+                        continue;
+                    }
+                    // Filters that block without the service are explained.
                     assert_eq!(
-                        outcome.files,
-                        files("old program", "old config"),
-                        "{context}"
+                        error.contains("`stopinet panic` removes them"),
+                        state.baseline && state.running.is_none(),
+                        "{context}: {error}"
                     );
-                    if state.running != outcome.initial.running {
+                    assert!(!error.contains("completely"), "{context}: {error}");
+                    let program = if case.missing {
+                        "new program"
+                    } else {
+                        "old program"
+                    };
+                    assert_eq!(outcome.files, files(program, "old config"), "{context}");
+                    let version = format!("{program}, old config");
+                    if case.before.on {
+                        assert_eq!(state.running, Some(version), "{context}");
+                    } else if state.running.is_some() {
                         // Only the service brings back a baseline that was
                         // already removed.
                         assert!(case.session_only && case.before.baseline, "{context}");
-                        assert_eq!(state.running.as_deref(), Some("old program, old config"));
+                        assert_eq!(state.running, Some(version), "{context}");
                     }
                     if state.running.is_some() {
                         assert!(!state.marked, "{context}");
                     }
                 }
             }
-        }
+        });
     }
 
     #[test]
     fn a_failed_way_back_is_reported_and_blocks_what_was_blocked() {
-        let folder = TestFolder::new("install-two-faults");
-        for case in cases() {
-            let calls = install(&folder, case, &[]).calls;
+        for_each_case("install-two-faults", |folder, case| {
+            let calls = install(folder, case, &[]).calls;
             for first in 0..calls {
-                for second in first + 1..first + 8 {
-                    for fault in [Fault::Refused, Fault::Done, Fault::Crashed] {
+                for fault in [Fault::Refused, Fault::Done, Fault::Crashed] {
+                    for second in first + 1.. {
                         let faults = [(first, fault), (second, fault)];
-                        let outcome = install(&folder, case, &faults);
+                        let outcome = install(folder, case, &faults);
                         let context = format!("{case:?}, {faults:?}");
+                        assert!(!outcome.restart_planned, "{context}");
                         let error = outcome.result.unwrap_err();
                         let State {
                             service,
@@ -595,14 +715,13 @@ mod tests {
                         // Filters that block without a service leave the
                         // program that removes them.
                         let program = outcome.files.iter().any(|(name, _)| name == PROGRAM);
-                        if baseline && first >= 1 {
-                            assert!(
-                                program || case.before.baseline && first < 2,
-                                "{context}: {error}"
-                            );
+                        let untouched = case.missing && first < STOPPING;
+                        if baseline && !untouched {
+                            assert!(program, "{context}: {error}");
                         }
                         if case.before.service.is_some() {
-                            assert!(service.is_some() && program, "{context}");
+                            assert!(service.is_some(), "{context}");
+                            assert!(program || untouched, "{context}");
                             // An update between persistent installations is
                             // never open, whatever fails.
                             if case.before.baseline && !case.session_only {
@@ -617,10 +736,13 @@ mod tests {
                         {
                             assert_eq!((running, baseline), (None, false), "{context}");
                         }
+                        if outcome.calls <= second {
+                            break;
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     #[test]
@@ -632,6 +754,7 @@ mod tests {
                 on: true,
                 baseline: true,
             },
+            missing: false,
             session_only: false,
         };
         lay_out(&folder, case);
@@ -648,9 +771,11 @@ mod tests {
                 running: Some("old program, old config".into()),
                 baseline: true,
                 marked: false,
+                restarts: true,
                 tray: true,
             },
             tray_closed: false,
+            restart_planned: false,
             calls: 0,
             faults: Vec::new(),
         };

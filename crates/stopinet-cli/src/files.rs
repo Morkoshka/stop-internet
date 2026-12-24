@@ -72,6 +72,11 @@ impl Replacement {
         self.items.is_empty()
     }
 
+    /// Whether every file is there already and only gets new content.
+    pub(crate) fn all_existed(&self) -> bool {
+        self.items.iter().all(|item| item.existed)
+    }
+
     /// Puts the new files in place. After an error it can be called again or
     /// taken back with [`undo`](Self::undo).
     pub(crate) fn swap(&mut self) -> Result<(), String> {
@@ -109,6 +114,18 @@ impl Replacement {
         }
         self.items.retain(|item| !item.swapped);
         self.clean_up();
+        problems
+    }
+
+    /// Puts back the files that were there, as [`undo`](Self::undo) does, and
+    /// puts in place the new ones of those that were missing.
+    pub(crate) fn undo_and_complete(&mut self) -> Vec<String> {
+        let (existed, missing) = self.items.drain(..).partition(|item| item.existed);
+        let mut missing = Self { items: missing };
+        self.items = existed;
+        let mut problems = self.undo();
+        problems.extend(missing.swap().err());
+        missing.finish();
         problems
     }
 
@@ -187,6 +204,10 @@ fn copy(source: &Path, target: &Path) -> Result<(), String> {
 /// Has Windows write the file to the disk now, so that a power cut after the
 /// swap does not leave an empty one. The file is complete without it.
 fn flush(path: &Path) {
+    // The tests write thousands of files and survive no power cut.
+    if cfg!(test) {
+        return;
+    }
     let _ = OpenOptions::new()
         .write(true)
         .open(path)
@@ -316,6 +337,30 @@ pub(crate) mod tests {
             }
             assert_eq!(replacement.undo(), Vec::<String>::new());
             assert_eq!(folder.list(), files(&[("a.exe", "old a")]), "{swap}");
+        }
+    }
+
+    #[test]
+    fn files_that_were_missing_can_stay() {
+        let folder = TestFolder::new("files-complete");
+        folder.write("a.exe", "old a");
+        for swap in [false, true] {
+            let _ = fs::remove_file(folder.file("b.exe"));
+            let mut replacement = Replacement::prepare([
+                (text("new a"), folder.file("a.exe")),
+                (text("new b"), folder.file("b.exe")),
+            ])
+            .unwrap();
+            assert!(!replacement.all_existed());
+            if swap {
+                replacement.swap().unwrap();
+            }
+            assert_eq!(replacement.undo_and_complete(), Vec::<String>::new());
+            assert_eq!(
+                folder.list(),
+                files(&[("a.exe", "old a"), ("b.exe", "new b")]),
+                "{swap}"
+            );
         }
     }
 
