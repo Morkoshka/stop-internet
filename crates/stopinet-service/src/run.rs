@@ -7,8 +7,8 @@
 //! 4. Follow the tunnel adapter and its addresses, through notifications
 //!    about interfaces and addresses and a periodic check, and the mode
 //!    chosen by the user, and rebuild the session rules when either
-//!    changes. "Normal internet" ends when its time is up, on wake-up and
-//!    when a user logs on.
+//!    changes. "Normal internet" ends when its time is up, when the machine
+//!    goes to sleep or wakes up and when a user logs on.
 //! 5. On stop, close the pipe and the dynamic session. The baseline keeps
 //!    blocking.
 
@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use stopinet_core::config::Config;
 use stopinet_core::control::{Choice, Refusal, Selection};
 use stopinet_core::protocol::{PIPE_NAME, Request, Response, Status};
-use stopinet_win::{Caller, NetworkWatch, PipeServer, observe_tunnel};
+use stopinet_win::{Caller, NetworkWatch, Observation, PipeServer, observe_tunnel};
 
-use crate::keeper::{Keeper, Windows};
+use crate::keeper::{Keeper, System, Windows};
 use crate::log::Log;
 
 /// Safety net for missed notifications. It is also how often a timed
@@ -36,6 +36,9 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Event {
     /// The service control manager asks the service to stop.
     Stop,
+    /// The machine is about to sleep or hibernate. The sender takes word that
+    /// the rules for it are in place.
+    Sleep(Sender<()>),
     /// The machine woke up from sleep or hibernation.
     Wake,
     /// A user logged on.
@@ -106,52 +109,19 @@ pub fn run(
         }
     };
 
-    let mut selection = Selection::default();
-    keeper.see(observe_tunnel(&config.tunnel), log);
-    keeper.apply(selection.mode(), log)?;
+    let mut service = Service {
+        config: &config,
+        selection: Selection::default(),
+        keeper,
+    };
+    service.round(Vec::new(), observe_tunnel(&config.tunnel), log)?;
     let pipe = serve_pipe(sender, log);
     running();
     log.write("running");
 
-    loop {
-        let batch = next(events);
-        if batch.stop {
-            break;
-        }
-        let now = Instant::now();
-        if batch.woke {
-            selection.reset();
-            log.write(format_args!("woke up, mode {:?}", selection.mode()));
-        }
-        if batch.logon {
-            selection.reset();
-            log.write(format_args!("user logged on, mode {:?}", selection.mode()));
-        }
-        if selection.expire(now) {
-            log.write("normal internet time is up, mode TunnelOnly");
-        }
-        // One look at the adapters is enough for all requests of the batch.
-        keeper.see(observe_tunnel(&config.tunnel), log);
-        keeper.apply(selection.mode(), log)?;
-
-        for command in batch.commands {
-            let result = carry_out(&mut selection, &command, now, log);
-            // The new rules are in place before the client hears about them.
-            keeper.apply(selection.mode(), log)?;
-            let response = match result {
-                Ok(()) => Response::Status(Status {
-                    mode: selection.mode(),
-                    tunnel: keeper.tunnel(),
-                    left: selection.remaining(Instant::now()),
-                    durations: config.normal_mode.durations_min.clone(),
-                    skipped: keeper.skipped_apps(),
-                    version: Some(env!("CARGO_PKG_VERSION").into()),
-                }),
-                Err(refusal) => Response::Refused(refusal),
-            };
-            let _ = command.reply.send(response);
-        }
-        keeper.check(selection.mode(), log)?;
+    while let Some(events) = next(events) {
+        // One look at the adapters is enough for all events of the round.
+        service.round(events, observe_tunnel(&config.tunnel), log)?;
     }
 
     // Requests still queued are dropped, so their clients hear at once that
@@ -159,13 +129,87 @@ pub fn run(
     for _ in events.try_iter() {}
     drop(pipe);
     drop(watch);
-    drop(keeper);
+    drop(service);
     log.write(if options.session_only {
         "stopped, all filters removed"
     } else {
         "stopped, session rules removed, the baseline keeps blocking"
     });
     Ok(())
+}
+
+/// The mode chosen by the user and the filters that follow it.
+struct Service<'a, S> {
+    config: &'a Config,
+    selection: Selection,
+    keeper: Keeper<'a, S>,
+}
+
+impl<S: System> Service<'_, S> {
+    /// One round of the main loop: carries out the events in the order they
+    /// came, so that a request from before a wake-up does not outlive it, and
+    /// brings the filters in line with the mode and the tunnel.
+    fn round(
+        &mut self,
+        events: Vec<Event>,
+        tunnel: Observation,
+        log: &mut Log,
+    ) -> Result<(), String> {
+        if self.selection.expire(Instant::now()) {
+            log.write("normal internet time is up, mode TunnelOnly");
+        }
+        self.keeper.see(tunnel, log);
+        for event in events {
+            match event {
+                Event::Sleep(ready) => {
+                    self.reset("going to sleep", log)?;
+                    let _ = ready.send(());
+                }
+                Event::Wake => self.reset("woke up", log)?,
+                Event::Logon => self.reset("user logged on", log)?,
+                Event::Request(command) => self.answer(&command, log)?,
+                // The look at the tunnel is all that they need.
+                Event::Network | Event::Stop => {}
+            }
+        }
+        self.keeper.apply(self.selection.mode(), log)?;
+        self.keeper.check(self.selection.mode(), log)
+    }
+
+    /// Ends "normal internet". The rules are in place when it returns.
+    fn reset(&mut self, why: &str, log: &mut Log) -> Result<(), String> {
+        self.selection.reset();
+        log.write(format_args!("{why}, mode {:?}", self.selection.mode()));
+        self.keeper.apply(self.selection.mode(), log)
+    }
+
+    /// Carries out a request. The new rules are in place before the client
+    /// hears about them.
+    fn answer(&mut self, command: &Command, log: &mut Log) -> Result<(), String> {
+        let result = carry_out(&mut self.selection, command, Instant::now(), log);
+        self.keeper.apply(self.selection.mode(), log)?;
+        let response = match result {
+            Ok(()) => Response::Status(Status {
+                mode: self.selection.mode(),
+                tunnel: self.keeper.tunnel(),
+                left: self.selection.remaining(Instant::now()),
+                durations: self.config.normal_mode.durations_min.clone(),
+                skipped: self.keeper.skipped_apps(),
+                version: Some(env!("CARGO_PKG_VERSION").into()),
+            }),
+            Err(refusal) => Response::Refused(refusal),
+        };
+        let _ = command.reply.send(response);
+        Ok(())
+    }
+}
+
+/// Tells the main loop that the machine is about to sleep and waits until the
+/// rules for it are in place, but no longer than `wait`. Returns whether they
+/// are; if not, the wake-up ends "normal internet".
+pub fn before_sleep(sender: &Sender<Event>, wait: Duration) -> bool {
+    let (ready, done) = mpsc::channel();
+    sender.send(Event::Sleep(ready)).is_ok() && done.recv_timeout(wait).is_ok()
 }
 
 /// Starts the named pipe. Without it the service still protects, so a
@@ -219,7 +263,7 @@ fn carry_out(
     let result = selection.choose(choice, command.caller.admin, now);
     match (result, choice) {
         (Ok(()), Choice::Normal { minutes: 0 }) => {
-            log.write("normal internet until reboot, wake-up or logon, asked by an administrator");
+            log.write("normal internet until reboot, sleep or logon, asked by an administrator");
         }
         (Ok(()), Choice::Normal { minutes }) => log.write(format_args!(
             "normal internet for {minutes} min, asked by an administrator"
@@ -233,53 +277,38 @@ fn carry_out(
     result
 }
 
-/// Events taken from the queue at once.
-#[derive(Debug, Default)]
-struct Batch {
-    /// Stop now; the rest of the batch does not matter.
-    stop: bool,
-    woke: bool,
-    logon: bool,
-    /// Requests in the order they came.
-    commands: Vec<Command>,
-}
-
 /// Waits for the next event or the periodic check, then takes every event
-/// already queued, so that a burst of notifications costs one check.
-fn next(events: &Receiver<Event>) -> Batch {
-    let mut batch = Batch::default();
+/// already queued, so that a burst of notifications costs one check. `None`
+/// means stop; the other events do not matter then.
+fn next(events: &Receiver<Event>) -> Option<Vec<Event>> {
     let first = match events.recv_timeout(CHECK_INTERVAL) {
         Ok(event) => Some(event),
         Err(RecvTimeoutError::Timeout) => None,
-        Err(RecvTimeoutError::Disconnected) => {
-            batch.stop = true;
-            return batch;
-        }
+        Err(RecvTimeoutError::Disconnected) => return None,
     };
+    let mut batch = Vec::new();
     for event in first.into_iter().chain(events.try_iter()) {
         match event {
-            Event::Stop => {
-                batch.stop = true;
-                return batch;
-            }
-            Event::Wake => batch.woke = true,
-            Event::Logon => batch.logon = true,
+            Event::Stop => return None,
             Event::Network => {}
-            Event::Request(command) => batch.commands.push(command),
+            event => batch.push(event),
         }
     }
-    batch
+    Some(batch)
 }
 
 #[cfg(test)]
 mod tests {
     use std::thread;
 
-    use stopinet_core::policy::Mode;
+    use stopinet_core::policy::{Mode, TunnelState};
 
     use super::*;
+    use crate::fake::{Fake, TestLog, config, up};
 
     const USER: Caller = Caller { admin: false };
+    const ADMIN: Caller = Caller { admin: true };
+    const NORMAL: Request = Request::Choose(Choice::Normal { minutes: 0 });
 
     fn command(request: Request) -> (Command, Receiver<Response>) {
         let (reply, answer) = mpsc::channel();
@@ -291,6 +320,134 @@ mod tests {
         (command, answer)
     }
 
+    /// The service after its start, with the tunnel up.
+    fn service<'a>(config: &'a Config, log: &mut TestLog) -> Service<'a, Fake> {
+        let mut keeper = Keeper::new(config, false, Fake::default());
+        keeper.install_baseline(&mut log.log).unwrap();
+        let mut service = Service {
+            config,
+            selection: Selection::default(),
+            keeper,
+        };
+        service.round(Vec::new(), up(), &mut log.log).unwrap();
+        service
+    }
+
+    /// A request of an administrator as an event, and its answer.
+    fn ask(request: Request) -> (Event, Receiver<Response>) {
+        let (mut command, answer) = command(request);
+        command.caller = ADMIN;
+        (Event::Request(command), answer)
+    }
+
+    /// Mode of the rules in place, as far as the tests need it.
+    fn permits_everything(service: &mut Service<'_, Fake>) -> bool {
+        let rules = service.keeper.system().sessions.last().unwrap();
+        rules.filters.iter().any(|f| f.conditions.is_empty())
+    }
+
+    #[test]
+    fn normal_internet_ends_before_the_machine_sleeps() {
+        let config = config();
+        let mut log = TestLog::new("sleep");
+        let mut service = service(&config, &mut log);
+        let (normal, answer) = ask(NORMAL);
+        service.round(vec![normal], up(), &mut log.log).unwrap();
+        assert!(matches!(
+            answer.try_recv(),
+            Ok(Response::Status(Status {
+                mode: Mode::Normal,
+                tunnel: TunnelState::Up,
+                ..
+            }))
+        ));
+        assert!(permits_everything(&mut service));
+
+        let (ready, done) = mpsc::channel();
+        service
+            .round(vec![Event::Sleep(ready)], up(), &mut log.log)
+            .unwrap();
+        assert_eq!(done.try_recv(), Ok(()));
+        assert!(!permits_everything(&mut service));
+        assert!(log.text().contains("going to sleep, mode TunnelOnly"));
+    }
+
+    #[test]
+    fn sleep_a_wake_up_and_a_logon_end_normal_internet_only() {
+        let config = config();
+        let mut log = TestLog::new("resets");
+        let mut service = service(&config, &mut log);
+        let resets: [fn() -> Event; 3] = [
+            || Event::Sleep(mpsc::channel().0),
+            || Event::Wake,
+            || Event::Logon,
+        ];
+        for reset in resets {
+            let round = vec![ask(NORMAL).0, reset()];
+            service.round(round, up(), &mut log.log).unwrap();
+            assert_eq!(service.selection.mode(), Mode::TunnelOnly);
+            assert!(!permits_everything(&mut service));
+
+            let round = vec![ask(Request::Choose(Choice::Proxy)).0, reset()];
+            service.round(round, up(), &mut log.log).unwrap();
+            assert_eq!(service.selection.mode(), Mode::Proxy);
+        }
+    }
+
+    #[test]
+    fn events_are_carried_out_in_their_order() {
+        let config = config();
+        let mut log = TestLog::new("order");
+        let mut service = service(&config, &mut log);
+        // Chosen after the wake-up, it stays; from before, it does not.
+        let round = vec![Event::Wake, ask(NORMAL).0];
+        service.round(round, up(), &mut log.log).unwrap();
+        assert_eq!(service.selection.mode(), Mode::Normal);
+        let round = vec![ask(NORMAL).0, Event::Wake];
+        service.round(round, up(), &mut log.log).unwrap();
+        assert_eq!(service.selection.mode(), Mode::TunnelOnly);
+    }
+
+    #[test]
+    fn nobody_hears_of_rules_that_are_not_in_place() {
+        let config = config();
+        let mut log = TestLog::new("no-rules");
+        let mut service = service(&config, &mut log);
+        service.keeper.system().failures = [31; 9].into();
+        let (proxy, answer) = ask(Request::Choose(Choice::Proxy));
+        assert!(service.round(vec![proxy], up(), &mut log.log).is_err());
+        assert!(answer.recv().is_err());
+
+        let (normal, _) = ask(NORMAL);
+        service.keeper.system().failures.clear();
+        service.round(vec![normal], up(), &mut log.log).unwrap();
+        service.keeper.system().failures = [31; 9].into();
+        let (ready, done) = mpsc::channel();
+        let sleep = vec![Event::Sleep(ready)];
+        assert!(service.round(sleep, up(), &mut log.log).is_err());
+        assert!(done.recv().is_err());
+    }
+
+    #[test]
+    fn going_to_sleep_waits_for_the_rules_but_not_for_long() {
+        let (sender, events) = mpsc::channel();
+        let main_loop = thread::spawn(move || {
+            let Ok(Event::Sleep(ready)) = events.recv() else {
+                panic!("expected sleep");
+            };
+            ready.send(()).unwrap();
+            events
+        });
+        assert!(before_sleep(&sender, Duration::from_secs(60)));
+
+        // The main loop is busy.
+        let events = main_loop.join().unwrap();
+        assert!(!before_sleep(&sender, Duration::from_millis(1)));
+        // It has stopped.
+        drop(events);
+        assert!(!before_sleep(&sender, Duration::from_secs(60)));
+    }
+
     #[test]
     fn a_burst_of_events_is_one_check() {
         let (sender, events) = mpsc::channel();
@@ -298,14 +455,13 @@ mod tests {
             sender.send(Event::Network).unwrap();
         }
         sender.send(Event::Wake).unwrap();
-        let batch = next(&events);
-        assert!(batch.woke && !batch.logon && !batch.stop);
-        assert!(batch.commands.is_empty());
+        let batch = next(&events).unwrap();
+        assert!(matches!(batch.as_slice(), [Event::Wake]), "{batch:?}");
         assert!(events.try_recv().is_err());
     }
 
     #[test]
-    fn requests_keep_their_order() {
+    fn events_keep_their_order() {
         let (sender, events) = mpsc::channel();
         sender
             .send(Event::Request(command(Request::Status).0))
@@ -314,10 +470,12 @@ mod tests {
         sender
             .send(Event::Request(command(Request::Choose(Choice::Proxy)).0))
             .unwrap();
-        let batch = next(&events);
-        assert!(batch.logon);
-        let requests: Vec<Request> = batch.commands.iter().map(|c| c.request).collect();
-        assert_eq!(requests, [Request::Status, Request::Choose(Choice::Proxy)]);
+        let batch = next(&events).unwrap();
+        let [Event::Request(first), Event::Logon, Event::Request(second)] = batch.as_slice() else {
+            panic!("{batch:?}");
+        };
+        assert_eq!(first.request, Request::Status);
+        assert_eq!(second.request, Request::Choose(Choice::Proxy));
     }
 
     #[test]
@@ -326,14 +484,14 @@ mod tests {
         sender.send(Event::Network).unwrap();
         sender.send(Event::Stop).unwrap();
         sender.send(Event::Wake).unwrap();
-        assert!(next(&events).stop);
+        assert!(next(&events).is_none());
     }
 
     #[test]
     fn a_closed_channel_stops() {
         let (sender, events) = mpsc::channel::<Event>();
         drop(sender);
-        assert!(next(&events).stop);
+        assert!(next(&events).is_none());
     }
 
     #[test]
@@ -391,7 +549,7 @@ mod tests {
         assert_eq!(selection.mode(), Mode::TunnelOnly);
 
         let (mut request, _) = command(Request::Choose(Choice::Normal { minutes: 15 }));
-        request.caller = Caller { admin: true };
+        request.caller = ADMIN;
         assert_eq!(carry_out(&mut selection, &request, now, &mut log), Ok(()));
         assert_eq!(selection.mode(), Mode::Normal);
 

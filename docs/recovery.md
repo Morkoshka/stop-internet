@@ -39,8 +39,7 @@ Set-Alias stopinet 'C:\Program Files\stop-internet\stopinet.exe'
 
 Tray menu → **Normal internet** → "For 15 minutes", "For 1 hour" or "Until
 reboot or sleep", then confirm the UAC prompt. It ends by itself, and also
-at every reboot, wake-up from sleep and sign-in. It needs the running
-service.
+at every reboot, sleep and sign-in. It needs the running service.
 
 The same from the terminal, until the next reboot:
 

@@ -39,9 +39,9 @@ impl Mode {
     /// All modes, for exhaustive checks.
     pub const ALL: [Self; 3] = [Self::TunnelOnly, Self::Proxy, Self::Normal];
 
-    /// Mode after the machine wakes up from sleep or hibernation, or after a
-    /// user logs on: "normal internet" never survives it, the protected
-    /// modes stay. A service start always begins with [`Mode::TunnelOnly`].
+    /// Mode after the machine goes to sleep or hibernation or wakes up, or
+    /// after a user logs on: "normal internet" never survives it, the
+    /// protected modes stay. A service start always begins with [`Mode::TunnelOnly`].
     pub fn after_reset(self) -> Self {
         match self {
             Self::Normal => Self::TunnelOnly,

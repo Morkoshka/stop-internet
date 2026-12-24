@@ -58,7 +58,7 @@ machine without stop-internet filters.
 | A3 | Disconnect Happ, open a site, connect again | Sites stop loading within about 2 s; after reconnecting they load again. The log shows "tunnel down" and "tunnel up". |
 | A4 | `Stop-Service stopinet`, then `stopinet status` | All filters gone, internet unrestricted. `Start-Service stopinet` brings them back. |
 | A5 | `Stop-Process -Name stopinet-service -Force` | Within about 5 s the service runs again (`stopinet status`), the log shows a new start. |
-| A6 | Sleep, wake up | The log shows "woke up, mode TunnelOnly"; the tunnel is followed as before. |
+| A6 | Sleep, wake up | The log shows "going to sleep, mode TunnelOnly" with the time of falling asleep, then "woke up, mode TunnelOnly"; the tunnel is followed as before. |
 | A7 | Restart Windows | The service starts by itself; until it does, the internet is open (session-only). |
 
 ## B. Persistent baseline
@@ -93,7 +93,7 @@ elevated; they say so.
 | C6 | Menu: Normal internet, For 15 minutes; answer **No** in the UAC prompt (program `stopinet-tray.exe`, unknown publisher) | Nothing changes. |
 | C7 | The same, answer **Yes** | The shield turns grey with a dash, tooltip "Protection off", "15 min left"; with Happ disconnected sites load directly. Log: "normal internet for 15 min, asked by an administrator". Back: menu, Tunnel only, without a prompt. |
 | C8 | Disconnect Happ. In the elevated window: `stopinet mode normal --minutes 1`; start a large download or a video in the browser; wait | After a minute and at most 2 s more the shield turns red, the log shows "normal internet time is up", and the download or video stops: returning to a protected mode cuts direct connections. Connect Happ again. |
-| C9 | Menu: Proxy; sleep, wake up | Still Proxy (log "woke up, mode Proxy"). Then menu: Normal internet, Until reboot or sleep (UAC), sleep and wake up again: log "woke up, mode TunnelOnly", the shield is green or red. |
+| C9 | Menu: Proxy; sleep, wake up | Still Proxy (log "going to sleep, mode Proxy" and "woke up, mode Proxy"). Then menu: Normal internet, Until reboot or sleep (UAC), sleep and wake up again: the log shows "going to sleep, mode TunnelOnly" and right after it "mode TunnelOnly, tunnel …: … filters in the session", both before the time of the wake-up, then "woke up, mode TunnelOnly"; the shield is green or red. |
 | C10 | Normal internet until reboot as in C9, then sign out (Start, your name, Sign out) and sign in | The log shows "user logged on, mode TunnelOnly". The tray icon starts by itself after the sign-in. |
 | C11 | Normal internet until reboot, then shut down and power on (Fast Startup) | Tunnel only after the power-on: the log shows a new start of the service or "user logged on, mode TunnelOnly". |
 | C12 | `Stop-Service stopinet`, look at the icon, then `Start-Service stopinet` | While stopped: a red shield, "Service stopped", the menu offers only the log and closing. After the start the icon follows the tunnel again within a second or two. |

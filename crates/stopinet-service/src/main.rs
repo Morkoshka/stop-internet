@@ -4,12 +4,15 @@
 //! persistent baseline of WFP filters, follows the tunnel adapter and keeps
 //! the session rules on top of the baseline. The tray icon and the CLI
 //! switch modes over a named pipe. "Normal internet" ends when its time is
-//! up, on wake-up and when a user logs on. See `docs/design.md`.
+//! up, when the machine goes to sleep or wakes up and when a user logs on.
+//! See `docs/design.md`.
 //!
 //! The binary takes one optional argument, `--session-only`, set by
 //! `stopinet install --session-only`: nothing persistent is installed, so
 //! stopping the service removes every filter. It is meant for testing.
 
+#[cfg(test)]
+mod fake;
 mod keeper;
 mod log;
 mod run;
@@ -40,6 +43,10 @@ const FAILURE: ServiceExitCode = ServiceExitCode::ServiceSpecific(1);
 
 /// How long the service control manager should wait for a start.
 const START_WAIT: Duration = Duration::from_secs(30);
+
+/// How long going to sleep may wait for the rules of a protected mode. It is
+/// about as long as Windows waits for a service.
+const SLEEP_WAIT: Duration = Duration::from_secs(2);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -97,7 +104,14 @@ fn serve(options: &Options, log: &mut Log) -> Result<(), String> {
             let _ = control_sender.send(Event::Stop);
             ServiceControlHandlerResult::NoError
         }
-        // Sent on every wake-up, also without user input.
+        // Windows sleeps once every service has returned from here, or after
+        // about two seconds.
+        ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
+            run::before_sleep(&control_sender, SLEEP_WAIT);
+            ServiceControlHandlerResult::NoError
+        }
+        // Sent on every wake-up, also without user input. Not every sleep is
+        // announced, for example not one because the battery is empty.
         ServiceControl::PowerEvent(PowerEventParam::ResumeAutomatic) => {
             let _ = control_sender.send(Event::Wake);
             ServiceControlHandlerResult::NoError

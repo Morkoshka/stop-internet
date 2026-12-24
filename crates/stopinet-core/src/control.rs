@@ -2,8 +2,9 @@
 //!
 //! The service keeps one [`Selection`]. It starts in tunnel-only mode, so
 //! every service start, and with it every boot, returns to protection.
-//! A timed "normal internet" ends by itself; a wake-up from sleep or a user
-//! logon ends it too, with or without a time limit ([`Selection::reset`]).
+//! A timed "normal internet" ends by itself; going to sleep, waking up or a
+//! user logon ends it too, with or without a time limit
+//! ([`Selection::reset`]).
 //! It always ends in tunnel-only mode.
 //!
 //! Only an elevated administrator may lower protection. Switching between
@@ -22,7 +23,7 @@ pub enum Choice {
     /// [`Mode::Proxy`].
     Proxy,
     /// [`Mode::Normal`] for this many minutes; `0` means until the next
-    /// reboot, wake-up or logon.
+    /// reboot, sleep or logon.
     Normal {
         /// Duration in minutes, at most [`MAX_DURATION_MIN`].
         minutes: u32,
@@ -48,9 +49,9 @@ impl Choice {
 /// How long "normal internet" still lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Remaining {
-    /// No time limit: it ends with the next reboot, wake-up or logon.
+    /// No time limit: it ends with the next reboot, sleep or logon.
     UntilReset,
-    /// It ends after this time, or earlier with a reboot, wake-up or logon.
+    /// It ends after this time, or earlier with a reboot, sleep or logon.
     Time(Duration),
 }
 
@@ -130,7 +131,7 @@ impl Selection {
         }
     }
 
-    /// After a wake-up from sleep or a user logon: ends "normal internet",
+    /// Before sleep, after a wake-up or a user logon: ends "normal internet",
     /// the protected modes stay. Returns whether the mode changed.
     pub fn reset(&mut self) -> bool {
         let mode = self.mode.after_reset();

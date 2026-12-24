@@ -36,7 +36,7 @@ stop-internet protects against:
   [Modes](#modes)), IPv6 and Teredo outside the tunnel;
 - the VPN client, its core or stop-internet crashing;
 - forgetting that protection is off: "normal internet" is time-limited and
-  every boot, wake-up and user logon returns to the protected mode.
+  every boot, sleep and user logon returns to the protected mode.
 
 It does not protect against:
 
@@ -114,9 +114,9 @@ down.
 administrator, which the tray gets through a UAC prompt. It lasts as long as
 chosen from `normal_mode.durations_min` (15 minutes, an hour or until reboot
 by default) and then returns to "tunnel only". It also ends on every service
-start, boot, wake-up from sleep or hibernation and user logon. Proxy mode
-survives a wake-up and a logon; a service start always begins in "tunnel
-only".
+start and boot, when the computer goes to sleep or hibernation, on every
+wake-up and user logon. Proxy mode survives sleep and a logon; a service
+start always begins in "tunnel only".
 
 The tray can choose between the two protected modes by itself: proxy mode
 while the system proxy of Windows points to this computer, as it does with
@@ -244,9 +244,14 @@ every mode and state.
   turned up. A program on a network share is looked for only when the rules
   are rebuilt, since a server that does not answer would hold up the
   service.
-- **Sleep and wake-up.** On `PBT_APMRESUMEAUTOMATIC`, sent on every wake-up
-  from sleep or hibernation, "normal internet" ends and the tunnel is
-  checked again. The protected modes stay as they were. In the manual tests
+- **Sleep and wake-up.** On `PBT_APMSUSPEND`, sent before the computer goes
+  to sleep or hibernation, "normal internet" ends, so that the computer
+  wakes up with the rules of "tunnel only" and nothing passes the tunnel by
+  before the service runs again. The service answers Windows when these rules are in
+  place, or after 2 seconds, about as long as Windows waits. Not every
+  sleep is announced, for example not one because the battery is empty, so
+  "normal internet" also ends on `PBT_APMRESUMEAUTOMATIC`, sent on every
+  wake-up. The protected modes stay as they were. In the manual tests
   a shutdown and power-on with Fast Startup enabled started the service
   anew, which ends "normal internet" as well.
 - **User logon.** On `WTS_SESSION_LOGON` "normal internet" ends too. This
@@ -254,8 +259,8 @@ every mode and state.
   starting it, and a sign-in after a sign-out or a switch of users.
 - **Mode change.** A client asks over the named pipe (see
   [Tray icon and named pipe](#tray-icon-and-named-pipe)). The service
-  carries out the request in its main loop and answers only when the new
-  rules are in place. A timed "normal internet" is checked with the tunnel,
+  carries out the request in its main loop, in the order of the events, and
+  answers only when the new rules are in place. A timed "normal internet" is checked with the tunnel,
   every 2 seconds, so it ends at most that much late.
 - **Switching to a protected mode.** Adding filters at ALE layers makes
   Windows re-authorize existing connections, so direct connections opened in
@@ -322,7 +327,7 @@ sequenceDiagram
 |---|---|
 | `status` | `ok mode=<tunnel\|proxy\|normal> tunnel=<up\|down> left=<seconds\|reset\|-> durations=<minutes,...> skipped=<number> version=<version>` |
 | `mode tunnel`, `mode proxy` | the same state line after the change |
-| `mode normal <minutes>` | the same, or `refused not-elevated`; `0` minutes means until the next reboot, wake-up or logon |
+| `mode normal <minutes>` | the same, or `refused not-elevated`; `0` minutes means until the next reboot, sleep or logon |
 | anything else | `refused bad-request` |
 
 `skipped` is the number of programs without rules, because their files were
