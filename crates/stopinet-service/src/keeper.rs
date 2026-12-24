@@ -498,11 +498,12 @@ mod tests {
 
     use stopinet_core::policy::SYSTEM_SERVICES_APP;
     use stopinet_win::Lifetime;
+    use stopinet_win::plan::FilterSpec;
 
     use super::*;
     use crate::fake::{
-        BadCommit, DAEMON, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, Fake, GAME, Objects,
-        TestLog, config, up,
+        BadCommit, DAEMON, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, Fake, Faults, GAME,
+        Objects, TestLog, config, up,
     };
 
     #[test]
@@ -715,6 +716,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn after_an_error_in_any_call_the_rules_are_right_or_gone() {
+        let config = config();
+        // Calls that fail one after the other, and the steps that they can
+        // make fail without a baseline and with one. In an open session a
+        // failed attempt takes two of them, because the abort fails too.
+        // Without a baseline the new session outlasts some more.
+        let cases: [(usize, &[usize], &[usize]); 5] = [
+            (1, &[], &[]),
+            (2, &[], &[]),
+            (3, &[0], &[0]),
+            (6, &[0], &[0, 1, 2]),
+            (9, &[0, 1, 2], &[0, 1, 2]),
+        ];
+        for (count, without, with) in cases {
+            for (session_only, may_fail) in [(true, without), (false, with)] {
+                let mut log = TestLog::new("any-call");
+                let (expected, _) = rules_with_faults(&config, session_only, None, &mut log);
+                assert_eq!(expected.len(), 4);
+                let mut failed = BTreeSet::new();
+                for done in [false, true] {
+                    for after in 0.. {
+                        let faults = Faults { after, count, done };
+                        let (rules, reached) =
+                            rules_with_faults(&config, session_only, Some(faults), &mut log);
+                        let case = format!("{faults:?}, session-only: {session_only}");
+                        assert!(expected.starts_with(&rules), "{case}");
+                        if rules.len() < expected.len() {
+                            failed.insert(rules.len());
+                        }
+                        if !reached {
+                            break;
+                        }
+                    }
+                }
+                let case = format!("{count} errors, session-only: {session_only}");
+                assert!(failed.iter().eq(may_fail), "{case}: {failed:?}");
+                // A new session opens the network for a moment, so a few
+                // errors are no reason for it.
+                let new_session = log.text().contains("in a new session");
+                assert_eq!(new_session, session_only && count > 3, "{case}");
+            }
+        }
+    }
+
+    /// Starts a service, goes to "normal internet" and back and checks the
+    /// filters. Returns what was in place after each of these steps until
+    /// one failed, and whether it got as far as the faults.
+    fn rules_with_faults(
+        config: &Config,
+        session_only: bool,
+        faults: Option<Faults>,
+        log: &mut TestLog,
+    ) -> (Vec<(Inventory, Vec<FilterSpec>)>, bool) {
+        let windows = Fake::default();
+        windows.state().faults = faults;
+        let mut keeper = Keeper::new(config, session_only, windows.clone());
+        keeper.see(up(), &mut log.log);
+        let mut rules = Vec::new();
+        for step in 0..4 {
+            let result = match step {
+                0 => keeper
+                    .install_baseline(&mut log.log)
+                    .and_then(|()| keeper.apply(Mode::TunnelOnly, &mut log.log)),
+                1 => keeper.apply(Mode::Normal, &mut log.log),
+                2 => keeper.apply(Mode::TunnelOnly, &mut log.log),
+                _ => check(&mut keeper, log),
+            };
+            if result.is_err() {
+                break;
+            }
+            let there = &windows.state().there;
+            rules.push((there.inventory(), there.rules()));
+        }
+        // The service ends, after an error too.
+        drop(keeper);
+        let state = windows.state();
+        assert!(state.there.rules().is_empty(), "{faults:?}");
+        let left = state.faults.map(|faults| faults.count);
+        (rules, left != faults.map(|faults| faults.count))
     }
 
     #[test]

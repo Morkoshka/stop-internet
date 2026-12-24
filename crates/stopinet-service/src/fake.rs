@@ -39,9 +39,10 @@ fn failed<T>(code: u32) -> Result<T, WfpError> {
     })
 }
 
-/// Windows as the tests see it. Its [`State`] is shared with the sessions
-/// that the service opens, so do not hold it while the service works.
-#[derive(Debug, Default)]
+/// Windows as the tests see it. Its [`State`] is shared with the clones and
+/// with the sessions that the service opens, so do not hold it while the
+/// service works.
+#[derive(Debug, Clone, Default)]
 pub struct Fake(Rc<RefCell<State>>);
 
 impl Fake {
@@ -61,6 +62,8 @@ pub struct State {
     pub bad_commits: VecDeque<BadCommit>,
     /// The next lists of dynamic filters cannot be read.
     pub failing_lists: usize,
+    /// Calls of any kind that fail.
+    pub faults: Option<Faults>,
     /// Time that every call that changes filters takes.
     pub delay: Duration,
     /// The boot-time copies cannot be installed.
@@ -89,6 +92,7 @@ impl Default for State {
             failures: VecDeque::new(),
             bad_commits: VecDeque::new(),
             failing_lists: 0,
+            faults: None,
             delay: Duration::ZERO,
             no_boot_time: false,
             absent: BTreeSet::new(),
@@ -113,6 +117,17 @@ pub enum BadCommit {
     Dropped,
     /// Nothing: the transaction is still open.
     LeftOpen,
+}
+
+/// Calls that report an error, one after the other. The search for a program
+/// is not among them: without the program its filters are left out.
+#[derive(Debug, Clone, Copy)]
+pub struct Faults {
+    /// Number of calls before them.
+    pub after: usize,
+    pub count: usize,
+    /// They do their work all the same.
+    pub done: bool,
 }
 
 /// What stop-internet has in the Base Filtering Engine.
@@ -158,6 +173,11 @@ impl Objects {
         }
     }
 
+    /// The rules of the dynamic sessions.
+    pub fn rules(&self) -> Vec<FilterSpec> {
+        self.dynamic.iter().map(|f| f.spec.clone()).collect()
+    }
+
     /// Number of dynamic filters that are not from the service.
     pub fn foreign(&self) -> usize {
         let foreign = |f: &&DynamicFilter| f.session == FOREIGN;
@@ -176,6 +196,29 @@ impl State {
     pub fn call(&mut self) -> Result<(), WfpError> {
         self.now += self.delay;
         self.failures.pop_front().map_or(Ok(()), failed)
+    }
+
+    /// Does the work of a call, unless it is one of the [`Faults`].
+    fn carry_out<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, WfpError>,
+    ) -> Result<T, WfpError> {
+        let Some(faults) = &mut self.faults else {
+            return work(self);
+        };
+        if faults.after > 0 {
+            faults.after -= 1;
+            return work(self);
+        }
+        let done = faults.done;
+        faults.count -= 1;
+        if faults.count == 0 {
+            self.faults = None;
+        }
+        if done {
+            work(self)?;
+        }
+        failed(ERROR_GEN_FAILURE)
     }
 
     fn new_id(&mut self) -> u64 {
@@ -223,42 +266,45 @@ impl System for Fake {
     type Session = FakeSession;
 
     fn install_baseline(&mut self, plan: &Plan) -> Result<BaselineReport, WfpError> {
-        let mut state = self.state();
-        state.call()?;
-        if matches!(state.there.provider, Some(Owner::Session(_))) {
-            return failed(FWP_E_ALREADY_EXISTS);
-        }
-        state.baselines += 1;
-        assert_eq!(plan, &plan.only(Scope::Persistent));
-        let (filters, skipped_apps) = state.resolve(plan);
-        state.there.provider = Some(Owner::Baseline);
-        state.there.sublayer = Some(Owner::Baseline);
-        state.there.persistent = filters;
-        state.there.boot_time = if state.no_boot_time { 0 } else { filters };
-        Ok(BaselineReport {
-            persistent: state.there.persistent,
-            boot_time: state.there.boot_time,
-            skipped_apps,
-            warnings: Vec::new(),
+        self.state().carry_out(|state| {
+            state.call()?;
+            if matches!(state.there.provider, Some(Owner::Session(_))) {
+                return failed(FWP_E_ALREADY_EXISTS);
+            }
+            state.baselines += 1;
+            assert_eq!(plan, &plan.only(Scope::Persistent));
+            let (filters, skipped_apps) = state.resolve(plan);
+            state.there.provider = Some(Owner::Baseline);
+            state.there.sublayer = Some(Owner::Baseline);
+            state.there.persistent = filters;
+            state.there.boot_time = if state.no_boot_time { 0 } else { filters };
+            Ok(BaselineReport {
+                persistent: state.there.persistent,
+                boot_time: state.there.boot_time,
+                skipped_apps,
+                warnings: Vec::new(),
+            })
         })
     }
 
     fn open_session(&mut self) -> Result<FakeSession, WfpError> {
+        let id = self.state().carry_out(|state| Ok(state.new_id()))?;
         Ok(FakeSession {
-            id: self.state().new_id(),
+            id,
             before: RefCell::default(),
             state: Rc::clone(&self.0),
         })
     }
 
     fn inventory(&mut self) -> Result<Inventory, WfpError> {
-        let mut state = self.state();
-        state.checks += 1;
-        if state.failing_checks > 0 {
-            state.failing_checks -= 1;
-            return failed(ERROR_GEN_FAILURE);
-        }
-        Ok(state.there.inventory())
+        self.state().carry_out(|state| {
+            state.checks += 1;
+            if state.failing_checks > 0 {
+                state.failing_checks -= 1;
+                return failed(ERROR_GEN_FAILURE);
+            }
+            Ok(state.there.inventory())
+        })
     }
 
     fn app_exists(&self, path: &Path) -> bool {
@@ -290,6 +336,16 @@ pub struct FakeSession {
 }
 
 impl FakeSession {
+    fn call<T>(&self, work: impl FnOnce(&mut State) -> Result<T, WfpError>) -> Result<T, WfpError> {
+        self.state.borrow_mut().carry_out(work)
+    }
+
+    fn roll_back(&self, state: &mut State) {
+        if let Some(before) = self.before.take() {
+            state.there = before;
+        }
+    }
+
     /// Whether a new filter can refer to a provider or a sublayer.
     fn refer(&self, to: Option<Owner>, not_found: u32) -> Result<(), WfpError> {
         match to {
@@ -304,41 +360,44 @@ impl Session for FakeSession {
     type App = ();
 
     fn begin(&self) -> Result<(), WfpError> {
-        let mut state = self.state.borrow_mut();
-        state.call()?;
-        if self.before.borrow().is_some() {
-            return failed(FWP_E_TXN_IN_PROGRESS);
-        }
-        self.before.replace(Some(state.there.clone()));
-        Ok(())
+        self.call(|state| {
+            state.call()?;
+            if self.before.borrow().is_some() {
+                return failed(FWP_E_TXN_IN_PROGRESS);
+            }
+            self.before.replace(Some(state.there.clone()));
+            Ok(())
+        })
     }
 
     fn commit(&self) -> Result<(), WfpError> {
-        let Some(before) = self.before.take() else {
-            return failed(FWP_E_NO_TXN_IN_PROGRESS);
-        };
-        let mut state = self.state.borrow_mut();
-        let bad = state.bad_commits.pop_front();
-        match bad {
-            Some(BadCommit::LeftOpen) => {
-                self.before.replace(Some(before));
+        self.call(|state| {
+            let Some(before) = self.before.take() else {
+                return failed(FWP_E_NO_TXN_IN_PROGRESS);
+            };
+            let bad = state.bad_commits.pop_front();
+            match bad {
+                Some(BadCommit::LeftOpen) => {
+                    self.before.replace(Some(before));
+                }
+                Some(BadCommit::Dropped) => state.there = before,
+                // Not the transaction that only registers the provider.
+                _ if state.there.provider == before.provider => {
+                    let rules = state.there.rules();
+                    state.sessions.push(rules);
+                }
+                _ => {}
             }
-            Some(BadCommit::Dropped) => state.there = before,
-            // Not the transaction that only registers the provider.
-            _ if state.there.provider == before.provider => {
-                let filters = &state.there.dynamic;
-                let rules = filters.iter().map(|f| f.spec.clone()).collect();
-                state.sessions.push(rules);
-            }
-            _ => {}
-        }
-        bad.map_or(Ok(()), |_| failed(ERROR_GEN_FAILURE))
+            bad.map_or(Ok(()), |_| failed(ERROR_GEN_FAILURE))
+        })
     }
 
     fn abort(&self) {
-        if let Some(before) = self.before.take() {
-            self.state.borrow_mut().there = before;
-        }
+        // Nobody hears about an error here.
+        let _ = self.call(|state| {
+            self.roll_back(state);
+            Ok(())
+        });
     }
 
     fn app(&self, path: &Path) -> Result<(), WfpError> {
@@ -350,27 +409,29 @@ impl Session for FakeSession {
 
     fn add_provider(&self, persistent: bool) -> Result<(), WfpError> {
         assert!(!persistent, "not in a dynamic session");
-        let there = &mut self.state.borrow_mut().there;
-        if there.provider.is_some() {
-            return failed(FWP_E_ALREADY_EXISTS);
-        }
-        there.provider = Some(Owner::Session(self.id));
-        Ok(())
+        self.call(|State { there, .. }| {
+            if there.provider.is_some() {
+                return failed(FWP_E_ALREADY_EXISTS);
+            }
+            there.provider = Some(Owner::Session(self.id));
+            Ok(())
+        })
     }
 
     fn add_sublayer(&self, persistent: bool) -> Result<(), WfpError> {
         assert!(!persistent, "not in a dynamic session");
-        let there = &mut self.state.borrow_mut().there;
-        self.refer(there.provider, FWP_E_PROVIDER_NOT_FOUND)?;
-        if there.sublayer.is_some() {
-            return failed(FWP_E_ALREADY_EXISTS);
-        }
-        there.sublayer = Some(Owner::Session(self.id));
-        Ok(())
+        self.call(|State { there, .. }| {
+            self.refer(there.provider, FWP_E_PROVIDER_NOT_FOUND)?;
+            if there.sublayer.is_some() {
+                return failed(FWP_E_ALREADY_EXISTS);
+            }
+            there.sublayer = Some(Owner::Session(self.id));
+            Ok(())
+        })
     }
 
     fn sublayer(&self) -> Result<Option<Lifetime>, WfpError> {
-        Ok(self.state.borrow().there.inventory().sublayer)
+        self.call(|state| Ok(state.there.inventory().sublayer))
     }
 
     fn add_filter(
@@ -381,46 +442,51 @@ impl Session for FakeSession {
     ) -> Result<u64, WfpError> {
         assert_eq!(lifetime, Lifetime::Dynamic, "not in a dynamic session");
         assert!(spec.app_path().is_none_or(|app| apps.contains_key(app)));
-        let mut state = self.state.borrow_mut();
-        self.refer(state.there.provider, FWP_E_PROVIDER_NOT_FOUND)?;
-        self.refer(state.there.sublayer, FWP_E_SUBLAYER_NOT_FOUND)?;
-        let id = state.new_id();
-        state.there.dynamic.push(DynamicFilter {
-            id,
-            session: self.id,
-            spec: spec.clone(),
-        });
-        Ok(id)
+        self.call(|state| {
+            self.refer(state.there.provider, FWP_E_PROVIDER_NOT_FOUND)?;
+            self.refer(state.there.sublayer, FWP_E_SUBLAYER_NOT_FOUND)?;
+            let id = state.new_id();
+            state.there.dynamic.push(DynamicFilter {
+                id,
+                session: self.id,
+                spec: spec.clone(),
+            });
+            Ok(id)
+        })
     }
 
     fn delete_filter(&self, id: u64) -> Result<(), WfpError> {
-        let dynamic = &mut self.state.borrow_mut().there.dynamic;
-        let Some(index) = dynamic.iter().position(|f| f.id == id) else {
-            return failed(FWP_E_FILTER_NOT_FOUND);
-        };
-        if dynamic[index].session != self.id {
-            return failed(FWP_E_WRONG_SESSION);
-        }
-        dynamic.remove(index);
-        Ok(())
+        self.call(|state| {
+            let dynamic = &mut state.there.dynamic;
+            let Some(index) = dynamic.iter().position(|f| f.id == id) else {
+                return failed(FWP_E_FILTER_NOT_FOUND);
+            };
+            if dynamic[index].session != self.id {
+                return failed(FWP_E_WRONG_SESSION);
+            }
+            dynamic.remove(index);
+            Ok(())
+        })
     }
 
     fn dynamic_filters(&self) -> Result<Vec<u64>, WfpError> {
         let in_transaction = self.before.borrow().is_some();
         assert!(in_transaction, "the list may be out of date");
-        let mut state = self.state.borrow_mut();
-        if state.failing_lists > 0 {
-            state.failing_lists -= 1;
-            return failed(ERROR_GEN_FAILURE);
-        }
-        Ok(state.there.dynamic.iter().map(|f| f.id).collect())
+        self.call(|state| {
+            if state.failing_lists > 0 {
+                state.failing_lists -= 1;
+                return failed(ERROR_GEN_FAILURE);
+            }
+            Ok(state.there.dynamic.iter().map(|f| f.id).collect())
+        })
     }
 }
 
 impl Drop for FakeSession {
     fn drop(&mut self) {
-        self.abort();
-        let there = &mut self.state.borrow_mut().there;
+        let state = &mut *self.state.borrow_mut();
+        self.roll_back(state);
+        let there = &mut state.there;
         there.dynamic.retain(|f| f.session != self.id);
         for owner in [&mut there.provider, &mut there.sublayer] {
             owner.take_if(|owner| *owner == Owner::Session(self.id));
