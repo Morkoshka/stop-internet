@@ -3,9 +3,9 @@
 Builds the installer: target\installer\stop-internet-<version>-setup.exe.
 
 .DESCRIPTION
-Builds the release programs with cargo, writes the icon of Setup to
-target\icon\stop-internet.ico, then compiles installer\stop-internet.iss with
-Inno Setup 6.4 or later. The version comes from Cargo.toml.
+Builds the release programs with cargo and checks that they need no
+Visual C++ package, writes the icon of Setup to target\icon\stop-internet.ico,
+then compiles installer\stop-internet.iss with Inno Setup 6.4 or later. The version comes from Cargo.toml.
 
 It writes only into target\ and changes nothing on the system. ISCC.exe is
 taken from PATH, from $env:ISCC or from the usual install folders of
@@ -45,12 +45,64 @@ function Find-Iscc {
     throw 'Inno Setup 6 not found. Install it (winget install --id JRSoftware.InnoSetup -e) or set $env:ISCC to ISCC.exe.'
 }
 
+# The names of the libraries in the import table of a program (PE format).
+function Get-ImportedLibrary([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550) { throw "$Path is not a PE file." }
+    $sectionCount = [BitConverter]::ToUInt16($bytes, $pe + 6)
+    $optional = $pe + 24
+    if ([BitConverter]::ToUInt16($bytes, $optional) -ne 0x20B) { throw "$Path is not a 64-bit program." }
+    $sections = $optional + [BitConverter]::ToUInt16($bytes, $pe + 20)
+
+    # The place in the file of an address in memory.
+    function Get-Offset([uint32]$Address) {
+        for ($i = 0; $i -lt $sectionCount; $i++) {
+            $section = $sections + 40 * $i
+            $start = [BitConverter]::ToUInt32($bytes, $section + 12)
+            $size = [BitConverter]::ToUInt32($bytes, $section + 16)
+            if ($Address -ge $start -and $Address -lt $start + $size) {
+                return $Address - $start + [BitConverter]::ToUInt32($bytes, $section + 20)
+            }
+        }
+        throw "The import table of $Path is damaged."
+    }
+
+    # The second data directory. One entry is 20 bytes, with the address of the
+    # name at 12; an entry without a name ends the table.
+    $table = [BitConverter]::ToUInt32($bytes, $optional + 120)
+    if ($table -eq 0) { throw "$Path has no import table." }
+    for ($entry = Get-Offset $table; ; $entry += 20) {
+        $name = [BitConverter]::ToUInt32($bytes, $entry + 12)
+        if ($name -eq 0) { break }
+        $first = Get-Offset $name
+        $end = [Array]::IndexOf($bytes, [byte]0, $first)
+        [Text.Encoding]::ASCII.GetString($bytes, $first, $end - $first)
+    }
+}
+
+# Stops if a program needs the C runtime from outside. With vcruntime140.dll
+# neither the service nor `stopinet panic` would start on a Windows without
+# the Visual C++ package, while the persistent filters keep blocking. The
+# api-ms-win-crt-* libraries are part of Windows 10, but they show just as
+# well that the runtime was not linked in.
+function Assert-StaticRuntime([string]$Path) {
+    $foreign = @(Get-ImportedLibrary $Path) -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt-)'
+    if ($foreign) {
+        throw "$Path imports $($foreign -join ', '). Build it with crt-static: see .cargo\config.toml, and check that RUSTFLAGS is not set."
+    }
+}
+
 Push-Location $root
 try {
     if (-not $SkipBuild) {
         cargo build --workspace --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed.' }
     }
+    foreach ($program in 'stopinet.exe', 'stopinet-service.exe', 'stopinet-tray.exe') {
+        Assert-StaticRuntime (Join-Path $root "target\release\$program")
+    }
+
     $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
     $version = ($metadata.packages | Where-Object { $_.name -eq 'stopinet-cli' }).version

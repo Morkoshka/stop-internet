@@ -1,0 +1,7 @@
+# Link the C runtime into the programs. Without this they need
+# vcruntime140.dll of the Visual C++ package, and on a Windows without it
+# neither the service nor `stopinet panic` starts, while the persistent
+# filters keep blocking. tools/build-installer.ps1 checks the result.
+# The RUSTFLAGS variable would replace these flags, so do not set it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
