@@ -207,6 +207,11 @@ every mode and state.
   update them is logged and does not stop the service.
 - Every change of state is applied in one WFP transaction, so there is no
   moment without a rule set.
+- A change that fails is tried again: three attempts at most, and no new one
+  after 2 seconds. If it still fails, the service exits with an error: its session
+  closes, the baseline blocks, and the service control manager starts the
+  service again. Trying longer would be worse, because the rules of "normal
+  internet" stay in place until the change succeeds.
 
 ## Lifecycle
 

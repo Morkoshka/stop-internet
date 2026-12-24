@@ -10,6 +10,7 @@
 //! `stopinet install --session-only`: nothing persistent is installed, so
 //! stopping the service removes every filter. It is meant for testing.
 
+mod keeper;
 mod log;
 mod run;
 

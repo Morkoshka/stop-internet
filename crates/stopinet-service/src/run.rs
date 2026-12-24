@@ -12,20 +12,16 @@
 //! 5. On stop, close the pipe and the dynamic session. The baseline keeps
 //!    blocking.
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use stopinet_core::config::Config;
 use stopinet_core::control::{Choice, Refusal, Selection};
-use stopinet_core::policy::{Mode, Policy, Scope, TunnelState};
 use stopinet_core::protocol::{PIPE_NAME, Request, Response, Status};
-use stopinet_win::persistent::install_baseline;
-use stopinet_win::{
-    Caller, Environment, Firewall, NetworkWatch, PipeServer, Plan, WfpError, observe_tunnel,
-};
+use stopinet_win::{Caller, NetworkWatch, PipeServer, observe_tunnel};
 
+use crate::keeper::{Keeper, Windows};
 use crate::log::Log;
 
 /// Safety net for missed notifications. It is also how often a timed
@@ -87,15 +83,14 @@ pub fn run(
         config.tunnel.adapter_name
     ));
 
-    let mut firewall = if options.session_only {
+    if options.session_only {
         log.write(
             "session-only mode: nothing persistent, all filters go away when the service stops",
         );
-        Firewall::open_dynamic().map_err(|e| explain(&e))?
-    } else {
-        baseline(&config, log)?;
-        Firewall::attach().map_err(|e| explain(&e))?
-    };
+    }
+    let system = Windows::new(options.session_only);
+    let mut keeper = Keeper::new(&config, options.session_only, system);
+    keeper.install_baseline(log)?;
 
     let network_sender = sender.clone();
     let watch = match NetworkWatch::start(move || {
@@ -112,8 +107,8 @@ pub fn run(
     };
 
     let mut selection = Selection::default();
-    let mut follower = Follower::new(options.session_only);
-    follower.update(&config, selection.mode(), &mut firewall, log)?;
+    keeper.see(observe_tunnel(&config.tunnel), log);
+    keeper.apply(selection.mode(), log)?;
     let pipe = serve_pipe(sender, log);
     running();
     log.write("running");
@@ -135,16 +130,18 @@ pub fn run(
         if selection.expire(now) {
             log.write("normal internet time is up, mode TunnelOnly");
         }
-        follower.update(&config, selection.mode(), &mut firewall, log)?;
+        // One look at the adapters is enough for all requests of the batch.
+        keeper.see(observe_tunnel(&config.tunnel), log);
+        keeper.apply(selection.mode(), log)?;
 
         for command in batch.commands {
             let result = carry_out(&mut selection, &command, now, log);
             // The new rules are in place before the client hears about them.
-            follower.update(&config, selection.mode(), &mut firewall, log)?;
+            keeper.apply(selection.mode(), log)?;
             let response = match result {
                 Ok(()) => Response::Status(Status {
                     mode: selection.mode(),
-                    tunnel: follower.tunnel,
+                    tunnel: keeper.tunnel(),
                     left: selection.remaining(Instant::now()),
                     durations: config.normal_mode.durations_min.clone(),
                 }),
@@ -159,28 +156,12 @@ pub fn run(
     for _ in events.try_iter() {}
     drop(pipe);
     drop(watch);
-    drop(firewall);
+    drop(keeper);
     log.write(if options.session_only {
         "stopped, all filters removed"
     } else {
         "stopped, session rules removed, the baseline keeps blocking"
     });
-    Ok(())
-}
-
-/// Installs the persistent part of the policy. It is the same for every
-/// mode and tunnel state.
-fn baseline(config: &Config, log: &mut Log) -> Result<(), String> {
-    let policy = Policy::build(config, Mode::TunnelOnly, TunnelState::Down);
-    let plan = Plan::build(&policy, &Environment::default());
-    let report = install_baseline(&plan).map_err(|e| explain(&e))?;
-    log.write(format_args!(
-        "baseline installed: {} persistent filters, {} boot-time copies",
-        report.persistent, report.boot_time
-    ));
-    for warning in &report.warnings {
-        log.write(format_args!("  note: {warning}"));
-    }
     Ok(())
 }
 
@@ -249,72 +230,6 @@ fn carry_out(
     result
 }
 
-/// Keeps the session rules in line with the mode and the tunnel.
-struct Follower {
-    session_only: bool,
-    /// The tunnel as last seen.
-    tunnel: TunnelState,
-    /// Mode, tunnel state and adapter of the rules in place.
-    applied: Option<(Mode, TunnelState, Option<u64>, Vec<IpAddr>)>,
-    last_note: Option<String>,
-}
-
-impl Follower {
-    fn new(session_only: bool) -> Self {
-        Self {
-            session_only,
-            tunnel: TunnelState::Down,
-            applied: None,
-            last_note: None,
-        }
-    }
-
-    /// Looks at the tunnel and rebuilds the rules if anything changed.
-    fn update(
-        &mut self,
-        config: &Config,
-        mode: Mode,
-        firewall: &mut Firewall,
-        log: &mut Log,
-    ) -> Result<(), String> {
-        let now = observe_tunnel(&config.tunnel);
-        self.tunnel = now.state;
-        let key = (mode, now.state, now.luid, now.addresses.clone());
-
-        if self.applied.as_ref() != Some(&key) {
-            let policy = Policy::build(config, mode, now.state);
-            let plan = Plan::build(&policy, &now.environment());
-            // Without the persistent baseline the dynamic session carries
-            // all rules; otherwise only the session rules on top of it.
-            let plan = if self.session_only {
-                plan
-            } else {
-                plan.only(Scope::Session)
-            };
-            let report = firewall
-                .apply(&plan)
-                .map_err(|e| format!("cannot apply the rules: {}", explain(&e)))?;
-            log.write(format_args!(
-                "mode {mode:?}, tunnel {}: {} filters in the session",
-                now.state.word(),
-                report.filters
-            ));
-            for warning in &report.warnings {
-                log.write(format_args!("  note: {warning}"));
-            }
-            self.applied = Some(key);
-        }
-
-        if now.note != self.last_note {
-            if let Some(note) = &now.note {
-                log.write(format_args!("tunnel: {note}"));
-            }
-            self.last_note = now.note;
-        }
-        Ok(())
-    }
-}
-
 /// Events taken from the queue at once.
 #[derive(Debug, Default)]
 struct Batch {
@@ -353,23 +268,11 @@ fn next(events: &Receiver<Event>) -> Batch {
     batch
 }
 
-fn explain(error: &WfpError) -> String {
-    if error.is_access_denied() {
-        format!("{error}: the service must run as LocalSystem")
-    } else if error.is_already_exists() {
-        format!(
-            "{error}: stop-internet objects of another kind are present. A trial may be \
-             running, or the persistent baseline is left from a full install while the \
-             service runs session-only; `stopinet panic` removes them"
-        )
-    } else {
-        error.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::thread;
+
+    use stopinet_core::policy::Mode;
 
     use super::*;
 
