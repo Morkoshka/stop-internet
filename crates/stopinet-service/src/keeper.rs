@@ -95,14 +95,16 @@ impl System for Windows {
 /// change fails and there is a baseline without the session, closes it.
 ///
 /// An error does not always mean that nothing changed: a commit may fail on
-/// the way back. Filters that nobody knows of, such as those of "normal
-/// internet", would then stay for good. Closing the session removes them
-/// all, the baseline blocks at once, and the next change opens a new session.
+/// the way back, and leave filters that nobody knows of, such as those of
+/// "normal internet". They go with the session: the baseline blocks at once,
+/// and the next change opens a new session.
 ///
 /// Without a baseline nothing would block then, so the session stays open
 /// with the earlier rules. They go on blocking, unless they are those of
-/// "normal internet". The next change removes the filters that nobody knows
-/// of, see [`Firewall::apply`].
+/// "normal internet".
+///
+/// In both cases the next change makes sure that no such filter is left, not
+/// even if Windows failed to close the session, see [`Firewall::apply`].
 fn in_session<F, T>(
     session: &mut Option<F>,
     baseline: bool,
@@ -373,10 +375,10 @@ impl<'a, S: System> Keeper<'a, S> {
     }
 
     /// Once a minute looks whether the filters are still there, and puts them
-    /// back if another program removed them. A session-only service also
-    /// removes filters that it does not know of. Programs that were not
-    /// found get their filters when they have turned up. Call it as often as
-    /// convenient.
+    /// back if another program removed them. If there are more than the
+    /// service knows of, it removes the others or ends. Programs that were
+    /// not found get their filters when they have turned up. Call it as often
+    /// as convenient.
     pub fn check(&mut self, mode: Mode, log: &mut Log) -> Result<(), String> {
         let now = self.system.now();
         if now < self.next_check {
@@ -405,18 +407,11 @@ impl<'a, S: System> Keeper<'a, S> {
                 "filters are missing: {lost}; installing them again"
             ));
         }
-        // A change that reported an error may leave filters behind, even one
-        // that permits everything. On top of a baseline the session closes
-        // after an error, so there are none.
-        let unknown = if self.session_only {
-            found.dynamic.saturating_sub(self.session.filters)
-        } else {
-            0
-        };
+        // No change leaves any behind. But one of them may permit everything,
+        // so that is worth a second look.
+        let unknown = found.dynamic.saturating_sub(self.session.filters);
         if unknown > 0 {
-            log.write(format_args!(
-                "unknown filters in the session: {unknown}; removing them"
-            ));
+            log.write(format_args!("unknown filters: {unknown}; removing them"));
         }
         let baseline_apps = self.found(&self.baseline.skipped_apps);
         let session_apps = self.found(&self.session.skipped_apps);
@@ -502,8 +497,9 @@ mod tests {
 
     use super::*;
     use crate::fake::{
-        BadCommit, DAEMON, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, Fake, Faults, GAME,
-        Objects, TestLog, config, up,
+        BadCommit, DAEMON, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND,
+        FWP_E_SUBLAYER_NOT_FOUND, FWP_E_WRONG_SESSION, Fake, Faults, GAME, Objects, TestLog,
+        config, up,
     };
 
     #[test]
@@ -801,18 +797,63 @@ mod tests {
     }
 
     #[test]
+    fn rules_of_a_session_that_does_not_close_end_the_service() {
+        let config = config();
+        let mut log = TestLog::new("stuck-session");
+        // The session closes after the first error, or without a baseline
+        // after the third.
+        for (session_only, errors) in [(false, 1), (true, 3)] {
+            let mut keeper = started(&config, session_only, &mut log);
+            keeper.apply(Mode::Normal, &mut log.log).unwrap();
+            keeper.system.state().bad_commits = vec![BadCommit::Dropped; errors].into();
+            keeper.system.state().stuck_sessions = true;
+            // "Normal internet" is still there and would outweigh the new
+            // rules. Only the end of the service closes the old session.
+            assert!(keeper.apply(Mode::TunnelOnly, &mut log.log).is_err());
+            let state = keeper.system.state();
+            assert!(state.bad_commits.is_empty());
+            assert!(state.there.permit_everything());
+        }
+    }
+
+    #[test]
     fn filters_of_another_session_are_not_deleted() {
         let config = config();
         let mut log = TestLog::new("foreign");
-        let mut keeper = started(&config, true, &mut log);
-        let foreign = normal(&config);
-        keeper.system.state().add_unknown(&foreign, true);
-        // Windows would not even let them in while the provider is ours.
-        // Rules that cannot be told from them are not applied over them.
-        assert!(keeper.apply(Mode::Proxy, &mut log.log).is_err());
-        let state = keeper.system.state();
-        assert_eq!(state.there.foreign(), foreign.filters.len());
-        assert_eq!(state.sessions.len(), 1);
+        // Whatever Windows answers when it does not delete one.
+        for (session_only, answer) in [
+            (false, FWP_E_WRONG_SESSION),
+            (false, FWP_E_FILTER_NOT_FOUND),
+            (true, FWP_E_WRONG_SESSION),
+            (true, FWP_E_FILTER_NOT_FOUND),
+        ] {
+            let mut keeper = started(&config, session_only, &mut log);
+            let foreign = normal(&config);
+            keeper.system.state().add_unknown(&foreign, true);
+            keeper.system.state().foreign_filter = answer;
+            // They would outweigh the new rules, so there are no new rules.
+            assert!(keeper.apply(Mode::Proxy, &mut log.log).is_err());
+            let state = keeper.system.state();
+            assert_eq!(state.there.foreign(), foreign.filters.len());
+            assert_eq!(state.sessions.len(), 1);
+        }
+    }
+
+    /// Microsoft does not say whether it does.
+    #[test]
+    fn the_list_may_still_show_what_was_just_deleted() {
+        let config = config();
+        let mut log = TestLog::new("stale-list");
+        for session_only in [false, true] {
+            let mut keeper = started(&config, session_only, &mut log);
+            keeper.system.state().stale_lists = true;
+            for mode in [Mode::Normal, Mode::TunnelOnly] {
+                keeper.apply(mode, &mut log.log).unwrap();
+                let state = keeper.system.state();
+                assert!(state.pauses.is_empty());
+                assert_eq!(state.there.permit_everything(), mode == Mode::Normal);
+            }
+        }
     }
 
     #[test]
@@ -832,11 +873,13 @@ mod tests {
         assert!(keeper.apply(Mode::TunnelOnly, &mut log.log).is_err());
         assert_eq!(keeper.system.state().sessions.len(), 2);
 
-        // On top of the baseline nobody needs it.
+        // The same on top of the baseline.
         let mut keeper = started(&config, false, &mut log);
-        keeper.system.state().failing_lists = 3;
+        keeper.system.state().failing_lists = 2;
         keeper.apply(Mode::Normal, &mut log.log).unwrap();
-        assert_eq!(keeper.system.state().failing_lists, 3);
+        keeper.system.state().failing_lists = 3;
+        assert!(keeper.apply(Mode::TunnelOnly, &mut log.log).is_err());
+        assert_eq!(keeper.system.state().sessions.len(), 2);
     }
 
     #[test]
@@ -1036,28 +1079,28 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_a_baseline_gets_rid_of_unknown_filters() {
+    fn unknown_filters_are_removed_within_a_minute() {
         let config = config();
         let mut log = TestLog::new("unknown");
-        let mut keeper = started(&config, true, &mut log);
-        let complete = keeper.system.state().there.inventory();
-        keeper.system.state().add_unknown(&normal(&config), false);
-        assert!(keeper.system.state().there.permit_everything());
-        check(&mut keeper, &mut log).unwrap();
-        assert!(!keeper.system.state().there.permit_everything());
-        assert_eq!(keeper.system.state().there.inventory(), complete);
-        assert!(log.text().contains("unknown filters in the session: "));
+        for session_only in [false, true] {
+            let mut keeper = started(&config, session_only, &mut log);
+            let complete = keeper.system.state().there.inventory();
+            keeper.system.state().add_unknown(&normal(&config), false);
+            assert!(keeper.system.state().there.permit_everything());
+            check(&mut keeper, &mut log).unwrap();
+            assert!(!keeper.system.state().there.permit_everything());
+            assert_eq!(keeper.system.state().there.inventory(), complete);
 
-        // Clean: the next check has nothing to do.
-        check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.state().sessions.len(), 2);
+            // Clean: the next check has nothing to do.
+            check(&mut keeper, &mut log).unwrap();
+            assert_eq!(keeper.system.state().sessions.len(), 2);
 
-        // A session on top of the baseline closes after an error, so nothing
-        // unknown is left there, and the check does not look for it.
-        let mut keeper = started(&config, false, &mut log);
-        keeper.system.state().add_unknown(&normal(&config), false);
-        check(&mut keeper, &mut log).unwrap();
-        assert_eq!(keeper.system.state().sessions.len(), 1);
+            // Those of another session stay, so the service ends.
+            keeper.system.state().add_unknown(&normal(&config), true);
+            assert!(check(&mut keeper, &mut log).is_err());
+        }
+        let text = log.text();
+        assert_eq!(text.matches("unknown filters: ").count(), 4, "{text}");
     }
 
     #[test]

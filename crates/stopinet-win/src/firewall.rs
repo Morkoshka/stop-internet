@@ -29,9 +29,6 @@ pub struct ApplyReport {
 #[derive(Debug)]
 pub struct Firewall<S = Engine> {
     session: S,
-    /// The provider belongs to the session. Then so does every filter that
-    /// names it: the Base Filtering Engine lets no other session refer to it.
-    standalone: bool,
     active: Vec<u64>,
 }
 
@@ -56,7 +53,6 @@ impl<S: Session> Firewall<S> {
         })?;
         Ok(Self {
             session,
-            standalone: true,
             active: Vec::new(),
         })
     }
@@ -83,7 +79,6 @@ impl<S: Session> Firewall<S> {
         }
         Ok(Self {
             session,
-            standalone: false,
             active: Vec::new(),
         })
     }
@@ -93,10 +88,12 @@ impl<S: Session> Firewall<S> {
     ///
     /// On error the previous filters usually stay in place. But the change
     /// may have been made all the same, and then there are filters that are
-    /// not among the active ones, such as those of "normal internet". The
-    /// next change of a [`standalone`](Self::standalone) firewall removes
-    /// them. An [attached](Self::attach) one must not be used after an error:
-    /// dropping it removes them.
+    /// not among the active ones, such as those of "normal internet". A
+    /// session that was dropped after an error may leave some behind too, if
+    /// Windows did not close it. So the change removes every dynamic filter
+    /// of stop-internet, and it fails if one of them stays. One that belongs
+    /// to another session does, because only the end of that session removes
+    /// it.
     pub fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError> {
         let Resolved {
             apps,
@@ -110,9 +107,10 @@ impl<S: Session> Firewall<S> {
             for &id in previous {
                 unless_gone(session.delete_filter(id))?;
             }
-            if self.standalone {
-                for id in session.dynamic_filters()? {
-                    unless_gone(session.delete_filter(id))?;
+            for id in session.dynamic_filters()? {
+                // The previous ones are gone, listed or not.
+                if !previous.contains(&id) {
+                    session.delete_filter(id)?;
                 }
             }
             add_filters(session, &plan.filters, &apps, Lifetime::Dynamic)

@@ -24,11 +24,11 @@ const FOREIGN: u64 = 0;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_GEN_FAILURE: u32 = 31;
-const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
+pub const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
 pub const FWP_E_PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
 pub const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
 const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
-const FWP_E_WRONG_SESSION: u32 = 0x8032_000C;
+pub const FWP_E_WRONG_SESSION: u32 = 0x8032_000C;
 const FWP_E_NO_TXN_IN_PROGRESS: u32 = 0x8032_000D;
 const FWP_E_TXN_IN_PROGRESS: u32 = 0x8032_000E;
 
@@ -62,8 +62,14 @@ pub struct State {
     pub bad_commits: VecDeque<BadCommit>,
     /// The next lists of dynamic filters cannot be read.
     pub failing_lists: usize,
+    /// The lists still show what the same transaction has deleted.
+    pub stale_lists: bool,
     /// Calls of any kind that fail.
     pub faults: Option<Faults>,
+    /// Sessions stay open when the service closes them.
+    pub stuck_sessions: bool,
+    /// The error for deleting a filter of another session.
+    pub foreign_filter: u32,
     /// Time that every call that changes filters takes.
     pub delay: Duration,
     /// The boot-time copies cannot be installed.
@@ -92,7 +98,10 @@ impl Default for State {
             failures: VecDeque::new(),
             bad_commits: VecDeque::new(),
             failing_lists: 0,
+            stale_lists: false,
             faults: None,
+            stuck_sessions: false,
+            foreign_filter: FWP_E_WRONG_SESSION,
             delay: Duration::ZERO,
             no_boot_time: false,
             absent: BTreeSet::new(),
@@ -462,7 +471,7 @@ impl Session for FakeSession {
                 return failed(FWP_E_FILTER_NOT_FOUND);
             };
             if dynamic[index].session != self.id {
-                return failed(FWP_E_WRONG_SESSION);
+                return failed(state.foreign_filter);
             }
             dynamic.remove(index);
             Ok(())
@@ -477,7 +486,12 @@ impl Session for FakeSession {
                 state.failing_lists -= 1;
                 return failed(ERROR_GEN_FAILURE);
             }
-            Ok(state.there.dynamic.iter().map(|f| f.id).collect())
+            let before = self.before.borrow();
+            let there = match &*before {
+                Some(before) if state.stale_lists => before,
+                _ => &state.there,
+            };
+            Ok(there.dynamic.iter().map(|f| f.id).collect())
         })
     }
 }
@@ -486,6 +500,9 @@ impl Drop for FakeSession {
     fn drop(&mut self) {
         let state = &mut *self.state.borrow_mut();
         self.roll_back(state);
+        if state.stuck_sessions {
+            return;
+        }
         let there = &mut state.there;
         there.dynamic.retain(|f| f.session != self.id);
         for owner in [&mut there.provider, &mut there.sublayer] {

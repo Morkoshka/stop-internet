@@ -209,12 +209,19 @@ every mode and state.
   TCP/IP driver and the start of the Base Filtering Engine, so a failure to
   update them is logged and does not stop the service.
 - Every change of state is applied in one WFP transaction, so there is no
-  moment without a rule set.
+  moment without a rule set. The transaction first removes all session
+  filters of stop-internet, also those that the service does not know of:
+  Windows can report an error for a change that it has made, or fail to
+  close a session. The rule of "normal internet" that permits everything
+  would then outweigh all later ones. If the list of the filters cannot be
+  read, or one of them belongs to another session and cannot be deleted, the
+  change fails.
 - A change that fails is tried again: three attempts at most, and no new one
   after 2 seconds. After a failed change of the session rules the service
-  first closes its session with every rule in it, so that until the next
-  attempt the baseline alone blocks and nothing of "normal internet" is
-  left. If the last attempt fails too, the service exits with an error, the
+  first closes its session with every rule in it. Unless Windows fails to do
+  so, the baseline alone blocks until the next attempt, and nothing of
+  "normal internet" is left. If the last attempt fails too, the service
+  exits with an error. That ends every session that is still open, the
   baseline goes on blocking, and the service control manager starts the
   service again. Two exceptions: a baseline that is complete except for a
   program that has just turned up is tried again a minute later, without
@@ -237,18 +244,19 @@ every mode and state.
   net. On a change it rebuilds the session rules. The tunnel is "up"
   when an adapter with the configured alias and driver exists and is
   operational.
-- **Missing filters.** Once a minute the service counts its filters and
-  compares them with what it installed. If another program removed some, it
-  puts back the part that is not complete, the baseline (with the provider
-  and the sublayer if they are gone too) or the session rules, and logs
-  what was missing. Until the check notices, usually within a minute, a
-  missing baseline blocks nothing. The same goes for the case that it
-  cannot be installed again: the service exits with an error and tries at
-  every restart. A check that fails is repeated a minute later; the third
-  failure in a row ends the service with an error, so that it starts over.
-  Boot-time copies that could not be installed do not count as missing. In
-  session-only mode the same check also removes filters that the service
-  does not know of, see "Session-only mode" below.
+- **Missing and unknown filters.** Once a minute the service counts its
+  filters and compares them with what it installed. If another program
+  removed some, it puts back the part that is not complete, the baseline
+  (with the provider and the sublayer if they are gone too) or the session
+  rules, and logs what was missing. Until the check notices, usually within
+  a minute, a missing baseline blocks nothing. The same goes for the case
+  that it cannot be installed again: the service exits with an error and
+  tries at every restart. A check that fails is repeated a minute later; the
+  third failure in a row ends the service with an error, so that it starts
+  over. Boot-time copies that could not be installed do not count as
+  missing. If there are more session filters than the service knows of, it
+  makes the rules anew. That removes the others or, if they belong to
+  another session, ends the service like any change that fails.
 - **Programs that are not there yet.** WFP needs the file of a program to
   build its filter. Programs of the configuration that are not found are
   skipped, with a note in the log, and with the same check once a minute
@@ -303,11 +311,6 @@ every mode and state.
     the earlier ones. The rules of a protected mode go on blocking, but
     those of "normal internet" leave the network open until an attempt
     succeeds.
-  - Windows can report an error for a change that it has made. The service
-    does not know of the new filters then, and those of "normal internet"
-    would keep the network open. So every change first removes all filters
-    of the session, known or not. If the list of them cannot be read, the
-    change is refused.
   - If every attempt fails, the service closes the session, which opens the
     network, and tries again in a new one: at least once, and up to three
     times while the same 2 seconds last.
