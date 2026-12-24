@@ -9,8 +9,8 @@
 //!    chosen by the user, and rebuild the session rules when either
 //!    changes. "Normal internet" ends when its time is up, when the machine
 //!    goes to sleep or wakes up and when a user logs on.
-//! 5. On stop, close the pipe and the dynamic session. The baseline keeps
-//!    blocking.
+//! 5. On stop, close the dynamic session and then the pipe. The baseline
+//!    keeps blocking.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -119,17 +119,20 @@ pub fn run(
     running();
     log.write("running");
 
-    while let Some(events) = next(events) {
+    let result = loop {
+        let Some(batch) = next(events) else {
+            break Ok(());
+        };
         // One look at the adapters is enough for all events of the round.
-        service.round(events, observe_tunnel(&config.tunnel), log)?;
-    }
+        let tunnel = observe_tunnel(&config.tunnel);
+        if let Err(error) = service.round(batch, tunnel, log) {
+            break Err(error);
+        }
+    };
 
-    // Requests still queued are dropped, so their clients hear at once that
-    // the service is unavailable.
-    for _ in events.try_iter() {}
-    drop(pipe);
+    shut_down(service, events, pipe);
     drop(watch);
-    drop(service);
+    result?;
     log.write(if options.session_only {
         "stopped, all filters removed"
     } else {
@@ -202,6 +205,16 @@ impl<S: System> Service<'_, S> {
         let _ = command.reply.send(response);
         Ok(())
     }
+}
+
+/// Ends the service, also after an error. The session goes first and with it
+/// the rules of "normal internet", because closing the pipe can take as long
+/// as [`ANSWER_TIMEOUT`]. Then requests still queued are dropped, so that
+/// their clients hear at once that the service is unavailable.
+fn shut_down<S, P>(service: S, events: &Receiver<Event>, pipe: P) {
+    drop(service);
+    for _ in events.try_iter() {}
+    drop(pipe);
 }
 
 /// Tells the main loop that the machine is about to sleep and waits until the
@@ -299,6 +312,8 @@ fn next(events: &Receiver<Event>) -> Option<Vec<Event>> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::mpsc::TryRecvError;
     use std::thread;
 
     use stopinet_core::policy::{Mode, TunnelState};
@@ -426,6 +441,35 @@ mod tests {
         let sleep = vec![Event::Sleep(ready)];
         assert!(service.round(sleep, up(), &mut log.log).is_err());
         assert!(done.recv().is_err());
+    }
+
+    #[test]
+    fn the_rules_go_before_the_pipe_closes() {
+        /// Notes when it is dropped, and whether a client still waits then.
+        struct Part<'a>(
+            &'a str,
+            &'a RefCell<Vec<(String, bool)>>,
+            &'a Receiver<Response>,
+        );
+        impl Drop for Part<'_> {
+            fn drop(&mut self) {
+                let waits = self.2.try_recv() == Err(TryRecvError::Empty);
+                self.1.borrow_mut().push((self.0.into(), waits));
+            }
+        }
+        let (sender, events) = mpsc::channel();
+        let (event, answer) = ask(Request::Status);
+        sender.send(event).unwrap();
+        let order = RefCell::new(Vec::new());
+        shut_down(
+            Part("rules", &order, &answer),
+            &events,
+            Part("pipe", &order, &answer),
+        );
+        assert_eq!(
+            order.into_inner(),
+            [("rules".to_owned(), true), ("pipe".to_owned(), false)]
+        );
     }
 
     #[test]

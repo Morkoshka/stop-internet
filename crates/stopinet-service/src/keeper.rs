@@ -26,9 +26,7 @@ use crate::log::Log;
 const RETRY_PAUSES: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
 
 /// No further attempt after this time, because an attempt can take long by
-/// itself. Until one succeeds, the previous rules hold, and those of "normal
-/// internet" permit everything. Giving up is the safer end: the session
-/// closes with the service, and the baseline blocks.
+/// itself, and a client of the pipe waits for its answer.
 const RETRY_LIMIT: Duration = Duration::from_secs(2);
 
 /// How often the filters are checked, see [`Keeper::check`].
@@ -43,6 +41,8 @@ pub trait System {
     /// Installs the persistent rules of the plan, replacing earlier ones.
     fn install_baseline(&mut self, plan: &Plan) -> Result<BaselineReport, WfpError>;
     /// Replaces the filters of the dynamic session with those of the plan.
+    /// After an error none of them is left, unless the session also holds the
+    /// baseline: then the earlier ones stay.
     fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError>;
     /// Counts the filters of stop-internet that are in place.
     fn inventory(&mut self) -> Result<Inventory, WfpError>;
@@ -79,15 +79,14 @@ impl System for Windows {
     }
 
     fn apply(&mut self, plan: &Plan) -> Result<ApplyReport, WfpError> {
-        let firewall = match &mut self.firewall {
-            Some(firewall) => firewall,
-            closed => closed.insert(if self.session_only {
-                Firewall::open_dynamic()?
-            } else {
-                Firewall::attach()?
-            }),
+        let open = if self.session_only {
+            Firewall::open_dynamic
+        } else {
+            Firewall::attach
         };
-        firewall.apply(plan)
+        in_session(&mut self.firewall, !self.session_only, open, |firewall| {
+            firewall.apply(plan)
+        })
     }
 
     /// Through a session of its own, so that it also tells when the dynamic
@@ -107,6 +106,33 @@ impl System for Windows {
     fn pause(&mut self, time: Duration) {
         thread::sleep(time);
     }
+}
+
+/// Makes a change in a session, which is opened first if there is none. If the
+/// change fails and there is a baseline without the session, closes it.
+///
+/// An error does not always mean that nothing changed: a commit may fail on
+/// the way back. Filters that nobody knows of, such as those of "normal
+/// internet", would then stay for good. Closing the session removes them
+/// all, the baseline blocks at once, and the next change opens a new session.
+///
+/// A session-only service has nothing else that blocks, so its session stays
+/// open with the earlier filters.
+fn in_session<F, T>(
+    session: &mut Option<F>,
+    baseline: bool,
+    open: impl FnOnce() -> Result<F, WfpError>,
+    change: impl FnOnce(&mut F) -> Result<T, WfpError>,
+) -> Result<T, WfpError> {
+    let mut current = match session.take() {
+        Some(current) => current,
+        None => open()?,
+    };
+    let result = change(&mut current);
+    if result.is_ok() || !baseline {
+        *session = Some(current);
+    }
+    result
 }
 
 /// Before the first look the tunnel counts as down.
@@ -285,6 +311,8 @@ impl<'a, S: System> Keeper<'a, S> {
         // Session rules need the sublayer of the baseline. When it is gone,
         // the baseline is gone too and nothing blocks, so it comes first.
         let baseline = (!self.session_only).then(|| self.baseline_plan());
+        // Whatever happens now, the rules in place are no longer the old ones.
+        self.applied = None;
         let mut installed = None;
         let result = retry(
             &mut self.system,
@@ -355,8 +383,13 @@ impl<'a, S: System> Keeper<'a, S> {
             log.write(format_args!("app {} found", file_name(app)));
         }
 
-        if lost.is_some_and(Lost::baseline) || !baseline_apps.is_empty() {
+        if lost.is_some_and(Lost::baseline) {
             self.install_baseline(log)?;
+        } else if !baseline_apps.is_empty()
+            && let Err(error) = self.install_baseline(log)
+        {
+            // The baseline without the new rules is still there and blocks.
+            log.write(format_args!("{error}; trying again in a minute"));
         }
         if lost.is_some_and(|l| l.session > 0) || !session_apps.is_empty() {
             self.applied = None;
@@ -505,11 +538,55 @@ mod tests {
         keeper.system.failures = VecDeque::from([31; 9]);
         let error = keeper.apply(Mode::TunnelOnly, &mut log.log).unwrap_err();
         assert!(error.starts_with("cannot apply the rules: "), "{error}");
-        // Three attempts, and the change does not count as made.
+        // Three attempts, and the old rules do not count as in place.
         assert_eq!(keeper.system.failures.len(), 6);
-        assert_eq!(keeper.applied.as_ref().unwrap().0, Mode::Normal);
+        assert_eq!(keeper.applied, None);
         assert!(keeper.install_baseline(&mut log.log).is_err());
         assert_eq!(keeper.system.failures.len(), 3);
+    }
+
+    #[test]
+    fn a_failed_change_closes_the_session() {
+        let error = WfpError {
+            operation: "FwpmTransactionCommit0",
+            code: 31,
+        };
+        let mut opened = 0;
+        let mut session: Option<Vec<&str>> = None;
+        let mut change = |filter: &'static str, result: Result<(), WfpError>| {
+            let open = || {
+                opened += 1;
+                Ok(Vec::new())
+            };
+            // The filter is there even when the call reports an error.
+            let outcome = in_session(&mut session, true, open, |filters| {
+                filters.push(filter);
+                result
+            });
+            assert_eq!(outcome, result);
+            session.clone()
+        };
+        assert_eq!(change("tunnel", Ok(())), Some(vec!["tunnel"]));
+        assert_eq!(change("normal", Err(error)), None);
+        // Nothing of the failed change comes back with the next session.
+        assert_eq!(change("tunnel", Ok(())), Some(vec!["tunnel"]));
+        assert_eq!(opened, 2);
+
+        let mut none: Option<()> = None;
+        let refused = in_session(&mut none, true, || Err(error), |()| Ok(()));
+        assert_eq!((refused, none), (Err(error), None));
+    }
+
+    #[test]
+    fn a_session_that_holds_the_baseline_stays_open_after_an_error() {
+        let error = WfpError {
+            operation: "FwpmTransactionBegin0",
+            code: 31,
+        };
+        let mut session = Some("blocks");
+        let open = || panic!("the session is open");
+        let refused: Result<(), _> = in_session(&mut session, false, open, |_| Err(error));
+        assert_eq!((refused, session), (Err(error), Some("blocks")));
     }
 
     #[test]
@@ -738,6 +815,22 @@ mod tests {
         assert!(!log.text().contains(r"C:\games"));
         check(&mut keeper, &mut log).unwrap();
         assert_eq!(keeper.system.baselines, 2);
+    }
+
+    #[test]
+    fn a_complete_baseline_that_cannot_grow_is_no_reason_to_end() {
+        let config = config();
+        let mut log = TestLog::new("cannot-grow");
+        let mut keeper = started_without(&[GAME], &config, false, &mut log);
+        keeper.system.absent.clear();
+        keeper.system.failures = VecDeque::from([31; 3]);
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.baselines, 1);
+        assert_eq!(keeper.skipped_apps(), 1);
+        assert!(log.text().contains("trying again in a minute"));
+        check(&mut keeper, &mut log).unwrap();
+        assert_eq!(keeper.system.baselines, 2);
+        assert_eq!(keeper.skipped_apps(), 0);
     }
 
     #[test]

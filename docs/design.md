@@ -47,7 +47,9 @@ It does not protect against:
   The filters of the host do not see their traffic, see
   [Mapping to WFP](#mapping-to-wfp);
 - software running as administrator: it can stop the service or remove the
-  filters. Stopping is still fail-closed, removal is not;
+  filters. Stopping is still fail-closed, removal is not: a running
+  service puts missing filters back, but only at its next check, see
+  [Lifecycle](#lifecycle);
 - anything inside the tunnel, which is the job of the VPN.
 
 ## How Happ 4.3 routes traffic on Windows
@@ -190,7 +192,8 @@ every mode and state.
   from the address of the server, and a computer connected to the provider
   without a router may have one with a public address. Windows cannot renew
   such a lease at that address directly; later it asks by broadcast, which
-  is permitted. If `svchost.exe` cannot be found, the service log names the
+  is permitted. If `C:\Windows\System32\svchost.exe` cannot be found, for
+  example because Windows is on another drive, the service log names the
   rules that are missing.
 - Session rules live in a dynamic WFP session of the service and vanish with
   it. Persistent rules use `FWPM_FILTER_FLAG_PERSISTENT`; boot-time copies
@@ -208,10 +211,15 @@ every mode and state.
 - Every change of state is applied in one WFP transaction, so there is no
   moment without a rule set.
 - A change that fails is tried again: three attempts at most, and no new one
-  after 2 seconds. If it still fails, the service exits with an error: its session
-  closes, the baseline blocks, and the service control manager starts the
-  service again. Trying longer would be worse, because the rules of "normal
-  internet" stay in place until the change succeeds.
+  after 2 seconds. After a failed change of the session rules the service
+  first closes its session with every rule in it, so that until the next
+  attempt the baseline alone blocks and nothing of "normal internet" is
+  left. If the last attempt fails too, the service exits with an error, the
+  baseline goes on blocking, and the service control manager starts the
+  service again. Two exceptions: a session-only service keeps its session
+  and the earlier rules between the attempts, because nothing else blocks
+  there; and a baseline that is complete except for a program that has just
+  turned up is tried again a minute later, without ending the service.
 
 ## Lifecycle
 
@@ -231,12 +239,14 @@ every mode and state.
   operational.
 - **Missing filters.** Once a minute the service counts its filters and
   compares them with what it installed. If another program removed some, it
-  installs the baseline again, with the provider and the sublayer if they
-  are gone too, and then the session rules, and logs what was missing.
-  Until then, for a minute at most, a missing baseline blocks nothing. A
-  check that fails is repeated a minute later; the third failure in a row
-  ends the service with an error, so that it starts over. Boot-time copies
-  that could not be installed do not count as missing.
+  puts back the part that is not complete, the baseline (with the provider
+  and the sublayer if they are gone too) or the session rules, and logs
+  what was missing. Until the check notices, usually within a minute, a
+  missing baseline blocks nothing. The same goes for the case that it
+  cannot be installed again: the service exits with an error and tries at
+  every restart. A check that fails is repeated a minute later; the third
+  failure in a row ends the service with an error, so that it starts over.
+  Boot-time copies that could not be installed do not count as missing.
 - **Programs that are not there yet.** WFP needs the file of a program to
   build its filter. Programs of the configuration that are not found are
   skipped, with a note in the log, and with the same check once a minute
@@ -247,11 +257,11 @@ every mode and state.
 - **Sleep and wake-up.** On `PBT_APMSUSPEND`, sent before the computer goes
   to sleep or hibernation, "normal internet" ends, so that the computer
   wakes up with the rules of "tunnel only" and nothing passes the tunnel by
-  before the service runs again. The service answers Windows when these rules are in
-  place, or after 2 seconds, about as long as Windows waits. Not every
-  sleep is announced, for example not one because the battery is empty, so
-  "normal internet" also ends on `PBT_APMRESUMEAUTOMATIC`, sent on every
-  wake-up. The protected modes stay as they were. In the manual tests
+  before the service runs again. The service answers Windows when these
+  rules are in place, or after 2 seconds, about as long as Windows waits.
+  Not every sleep is announced, for example not one because the battery is
+  empty, so "normal internet" also ends on `PBT_APMRESUMEAUTOMATIC`, sent on
+  every wake-up. The protected modes stay as they were. In the manual tests
   a shutdown and power-on with Fast Startup enabled started the service
   anew, which ends "normal internet" as well.
 - **User logon.** On `WTS_SESSION_LOGON` "normal internet" ends too. This
@@ -260,8 +270,9 @@ every mode and state.
 - **Mode change.** A client asks over the named pipe (see
   [Tray icon and named pipe](#tray-icon-and-named-pipe)). The service
   carries out the request in its main loop, in the order of the events, and
-  answers only when the new rules are in place. A timed "normal internet" is checked with the tunnel,
-  every 2 seconds, so it ends at most that much late.
+  answers only when the new rules are in place. A timed "normal internet" is
+  checked with the tunnel, every 2 seconds, so it usually ends at most that
+  much late.
 - **Switching to a protected mode.** Adding filters at ALE layers makes
   Windows re-authorize existing connections, so direct connections opened in
   normal mode are cut. Step C8 of the manual tests checks this.

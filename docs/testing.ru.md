@@ -53,7 +53,7 @@ Windows. Для каждого шага сказано, что он меняет
 | # | Действие | Ожидание |
 |---|---|---|
 | A1 | `.\target\release\stopinet.exe install --config config\stopinet.local.toml --session-only` | «service running». Что меняется: программы в `C:\Program Files\stop-internet`, конфигурация в `C:\ProgramData\stop-internet` (запись только у администраторов), служба `stopinet` с автоматическим запуском. Откат: `stopinet uninstall`. |
-| A2 | `stopinet status` | служба running, start AutoStart, session-only; provider и sublayer «session»; 0 persistent, 0 boot-time, сколько-то session-фильтров; туннель — как в Happ. В строке `version` новая версия и у `stopinet`, и у службы. |
+| A2 | `stopinet status` | служба running, start AutoStart, session-only; provider и sublayer «session»; 0 persistent, 0 boot-time, сколько-то session-фильтров; туннель — как в Happ. В строке `version` только что собранная версия, одна и та же у `stopinet` и у службы. |
 | A3 | Отключить Happ, открыть сайт, подключиться снова | Сайты перестают открываться примерно за 2 с; после подключения снова открываются. В журнале «tunnel down» и «tunnel up». |
 | A4 | `Stop-Service stopinet`, затем `stopinet status` | Фильтров нет, интернет без ограничений. `Start-Service stopinet` возвращает их. |
 | A5 | `Stop-Process -Name stopinet-service -Force` | Примерно через 5 с служба снова работает (`stopinet status`), в журнале новый запуск. |
