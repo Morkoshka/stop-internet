@@ -60,6 +60,7 @@ machine without stop-internet filters.
 | A5 | `Stop-Process -Name stopinet-service -Force` | Within about 5 s the service runs again (`stopinet status`), the log shows a new start. Until then the internet is open (session-only). |
 | A6 | Sleep, wake up | The log shows "going to sleep, mode TunnelOnly" with the time of falling asleep, then "woke up, mode TunnelOnly"; the tunnel is followed as before. |
 | A7 | Restart Windows | The service starts by itself; until it does, the internet is open (session-only). |
+| A8 | With Happ connected: `stopinet status`; `stopinet mode normal --minutes 5`; `stopinet mode tunnel`; `stopinet status`; wait a little over a minute; `Get-Content C:\ProgramData\stop-internet\service.log -Tail 10` | Changes the mode for a moment and nothing else; until `stopinet mode tunnel` undoes it, programs can connect past the tunnel. The log has a line "mode …: … filters in the session" for each of the two changes. `status` shows the same number of session filters both times, and it is the number in the last of these lines: the service finds all its filters, and none of "normal internet" is left. The log has no line with "cannot apply the rules", "unknown filters" or "filters are missing". |
 
 ## B. Persistent baseline
 

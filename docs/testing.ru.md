@@ -59,6 +59,7 @@ Windows. Для каждого шага сказано, что он меняет
 | A5 | `Stop-Process -Name stopinet-service -Force` | Примерно через 5 с служба снова работает (`stopinet status`), в журнале новый запуск. До этого интернет открыт (session-only). |
 | A6 | Сон, пробуждение | В журнале «going to sleep, mode TunnelOnly» со временем засыпания, затем «woke up, mode TunnelOnly»; туннель отслеживается как раньше. |
 | A7 | Перезагрузить Windows | Служба запускается сама; до её запуска интернет открыт (session-only). |
+| A8 | При подключённом Happ: `stopinet status`; `stopinet mode normal --minutes 5`; `stopinet mode tunnel`; `stopinet status`; подождать чуть больше минуты; `Get-Content C:\ProgramData\stop-internet\service.log -Tail 10` | Меняется только режим и только на время; пока его не вернёт `stopinet mode tunnel`, программы могут соединяться мимо туннеля. В журнале на каждую из двух смен есть строка «mode …: … filters in the session». Оба раза `status` показывает одно и то же число session-фильтров, то же, что в последней такой строке: служба видит все свои фильтры, и от «обычного интернета» ничего не осталось. В журнале нет строк с «cannot apply the rules», «unknown filters» и «filters are missing». |
 
 ## B. Постоянный базовый набор
 
