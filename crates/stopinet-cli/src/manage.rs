@@ -234,7 +234,8 @@ fn prepare(
         println!(
             "warning: until now {DATA_DIR} or something in it did not belong to \
              administrators. A program that opened it before this installation can still have \
-             access. To be sure, restart Windows and run this again."
+             access. To be sure, restart Windows and install your configuration again with \
+             --config <file>."
         );
     }
     if new_config.is_none() && was_open_to_others(&foreign) {

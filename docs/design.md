@@ -532,15 +532,18 @@ Limits:
   the folder and of everything in it. It does this before it stops the
   service, and ends with an error that names the file if there is a link in
   the folder, or if a program still holds something open that belonged to
-  another account. Once the new configuration is written next to the
-  installed one, it checks the folder again. If the configuration that is
-  kept could be changed by an ordinary program until then, `install` prints a
-  warning with its path. One gap is left: Windows does not show that a
+  another account. After such an error the earlier owners are put back, so
+  that the next try finds the same. Once the new configuration is written next
+  to the installed one, it checks the folder again. If the configuration that
+  is kept could be changed by an ordinary program until then, `install` prints
+  a warning with its path. One gap is left: Windows does not show that a
   program has opened the folder only to change its permissions, and such a
   program keeps this right until it ends. So if anything belonged to another
-  account, `install` also asks to restart Windows and to install again. If
-  the folder is missing when the service starts, the service creates it with
-  the same permissions from the first moment, or goes on without a log.
+  account, `install` also asks to restart Windows and to install the
+  configuration again from a file of your own. Setup shows these warnings only
+  in its log, unless `install` fails. If the folder is missing when the
+  service starts, the service creates it with the same permissions from the
+  first moment, or goes on without a log.
 - The service log, `%ProgramData%\stop-internet\service.log`, records events
   (start, stop, mode changes, tunnel up and down, errors), never remote
   addresses. Over 1 MiB it starts over and keeps one previous file.

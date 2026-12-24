@@ -171,17 +171,38 @@ pub fn restrict_to_admins(folder: &Path) -> Result<Vec<PathBuf>, TakeOverError> 
     take_over(folder, &Access::admins())
 }
 
+/// What belonged to somebody else, and to whom.
+struct Foreign {
+    path: PathBuf,
+    owner: String,
+}
+
 fn take_over(folder: &Path, access: &Access) -> Result<Vec<PathBuf>, TakeOverError> {
     let mut foreign = Vec::new();
+    let result = secure_all(folder, access, &mut foreign);
+    if result.is_err() {
+        // Only the owners show what others could change. Without them the
+        // next try would find nothing and trust everything.
+        for Foreign { path, owner } in &foreign {
+            let _ = Entry::open(path).and_then(|entry| entry.give_to(owner));
+        }
+    }
+    result.map(|()| foreign.into_iter().map(|entry| entry.path).collect())
+}
+
+fn secure_all(
+    folder: &Path,
+    access: &Access,
+    foreign: &mut Vec<Foreign>,
+) -> Result<(), TakeOverError> {
     let top = Entry::open(folder)?;
     if !top.is_folder {
         return Err(TakeOverError::Link(folder.into()));
     }
-    top.secure(access, Place::Top, &mut foreign)?;
+    top.secure(access, Place::Top, foreign)?;
     // From here on nobody else can put anything into the folder.
     let place = top.location()?;
-    secure_content(folder, &place, access, &mut foreign)?;
-    Ok(foreign)
+    secure_content(folder, &place, access, foreign)
 }
 
 /// `location` is where the folder really is.
@@ -189,7 +210,7 @@ fn secure_content(
     folder: &Path,
     location: &Path,
     access: &Access,
-    foreign: &mut Vec<PathBuf>,
+    foreign: &mut Vec<Foreign>,
 ) -> Result<(), TakeOverError> {
     let failed = |error| TakeOverError::Io(folder.into(), error);
     for entry in fs::read_dir(folder).map_err(failed)? {
@@ -270,26 +291,42 @@ impl<'a> Entry<'a> {
         &self,
         access: &Access,
         place: Place,
-        foreign: &mut Vec<PathBuf>,
+        foreign: &mut Vec<Foreign>,
     ) -> Result<(), TakeOverError> {
         let failed = |error| windows(self.path, error);
         let owner = owner(&self.file).map_err(failed)?;
         let descriptor = access.descriptor(place).map_err(failed)?;
+        self.set(
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &descriptor,
+        )?;
+        if !access.trusted.contains(&owner) {
+            foreign.push(Foreign {
+                path: self.path.into(),
+                owner,
+            });
+            self.expect_unused()?;
+        }
+        Ok(())
+    }
+
+    /// Changes only the owner.
+    fn give_to(&self, owner: &str) -> Result<(), TakeOverError> {
+        let descriptor = LocalDescriptor::from_sddl(&format!("O:{owner}"))
+            .map_err(|error| windows(self.path, error))?;
+        self.set(OWNER_SECURITY_INFORMATION, &descriptor)
+    }
+
+    /// Sets the given parts of the security descriptor.
+    fn set(&self, parts: u32, descriptor: &LocalDescriptor) -> Result<(), TakeOverError> {
         // SAFETY: the handle is open with the rights to change the owner and
-        // the permissions; the descriptor has both and outlives the call.
+        // the permissions; the descriptor is valid and outlives the call.
         let set = unsafe {
-            SetKernelObjectSecurity(
-                self.file.as_raw_handle(),
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                descriptor.as_ptr(),
-            )
+            SetKernelObjectSecurity(self.file.as_raw_handle(), parts, descriptor.as_ptr())
         };
         if set == 0 {
-            return Err(failed(Win32Error::last("SetKernelObjectSecurity")));
-        }
-        if !access.trusted.contains(&owner) {
-            foreign.push(self.path.into());
-            self.expect_unused()?;
+            let error = Win32Error::last("SetKernelObjectSecurity");
+            return Err(windows(self.path, error));
         }
         Ok(())
     }
@@ -556,6 +593,40 @@ mod tests {
         // The log of the running service is open too, but it is trusted.
         let _held = OpenOptions::new().append(true).open(&config).unwrap();
         take_over(&folder.0, &own(&folder)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_try_keeps_the_owners_for_the_next_one() {
+        let folder = TestFolder::new("security-again");
+        let config = folder.0.join("config.toml");
+        fs::write(&config, "text").unwrap();
+        let access = own(&folder);
+        // Windows lets only administrators give files away.
+        let _privileges = Privileges::enable(&[BACKUP, RESTORE]);
+        if Entry::open(&config).unwrap().give_to("BU").is_err() {
+            return;
+        }
+
+        let held = OpenOptions::new().append(true).open(&config).unwrap();
+        for _ in 0..2 {
+            let error = take_over(&folder.0, &access).unwrap_err();
+            assert!(matches!(error, TakeOverError::InUse(_)), "{error}");
+            assert_eq!(read(&config, OWNER_SECURITY_INFORMATION), "O:BU");
+        }
+        drop(held);
+        assert_eq!(take_over(&folder.0, &access).unwrap(), [config]);
+        assert_eq!(take_over(&folder.0, &access).unwrap(), [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn only_the_owner_changes_when_a_file_is_given_back() {
+        let folder = TestFolder::new("security-owner");
+        let access = own(&folder);
+        take_over(&folder.0, &access).unwrap();
+        let before = descriptor(&folder.0);
+        let entry = Entry::open(&folder.0).unwrap();
+        entry.give_to(&access.owner).unwrap();
+        assert_eq!(descriptor(&folder.0), before);
     }
 
     #[test]
