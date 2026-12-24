@@ -6,9 +6,9 @@
 //! service that Windows restarts after a failure stays off while it is there.
 //! Every other start removes it.
 //!
-//! The mark is a volatile registry key, which Windows drops when it shuts
-//! down. It switches protection off, so it lives in `HKLM\SOFTWARE`, where
-//! only administrators can write.
+//! The mark is a volatile registry key: it does not survive a restart of
+//! Windows. It switches protection off, so it lives in `HKLM\SOFTWARE`,
+//! where only administrators can write.
 
 use std::ptr;
 

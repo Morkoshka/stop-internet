@@ -299,15 +299,18 @@ every mode and state.
   cannot remove every object, it keeps the programs, so that it can be run
   again.
 - **`panic` and a crash.** Windows cannot be told to forget a restart that it
-  has planned after a crash, so `panic` leaves a mark before it does anything
-  else, and the service asks Windows why it was started
+  has planned after a crash. So `panic` leaves a mark as soon as the service
+  is stopped, and the service asks Windows why it was started
   (`QueryServiceDynamicInformation`). If the reason is a restart after a
   failure and the mark is there, the service logs this and ends without an
   error and without filters, so that Windows does not start it again. Any
   other start, and one whose reason or mark cannot be read, removes the mark
-  and protects as usual. The mark is a volatile registry key in
-  `HKLM\SOFTWARE`: only administrators can write there, and it is gone after
-  a restart of Windows.
+  and protects as usual. If the restart came just before the mark, `panic`
+  sees that the service runs again and repeats itself, up to three times. If
+  the service cannot be stopped, `panic` removes the mark: a service that
+  goes on protecting must not stay off after a crash. The mark is a volatile
+  registry key in `HKLM\SOFTWARE`: only administrators can write there, and
+  it does not survive a restart of Windows.
 - **`panic` and a service that does not stop.** `panic` waits up to 30
   seconds for a service that is just starting, since it takes no requests
   before it runs, and then 30 more for it to stop. After that it ends the

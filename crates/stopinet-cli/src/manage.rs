@@ -68,6 +68,9 @@ const FAILURE_RESET: Duration = Duration::from_secs(24 * 60 * 60);
 const STATE_TIMEOUT: Duration = Duration::from_secs(30);
 const STATE_POLL: Duration = Duration::from_millis(250);
 
+/// How often `panic` stops a service that Windows starts again.
+const PANIC_TRIES: u32 = 3;
+
 /// How long a process that was ended, and its filters, get to go away.
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -320,10 +323,11 @@ impl Machine for Windows {
     }
 
     fn switch_off(&mut self) -> Result<(), String> {
-        let Some(service) = &self.service else {
-            return Ok(());
+        let ended = match &self.service {
+            Some(service) => switch_off(service)?,
+            None => false,
         };
-        if switch_off(service)? == HowStopped::Ended {
+        if ended {
             wait_for_session_filters();
         }
         Ok(())
@@ -445,36 +449,56 @@ pub fn uninstall() -> Result<(), String> {
 }
 
 pub fn panic() -> Result<(), String> {
-    // First of all: if the service has just crashed, Windows starts it again
-    // in a few seconds. The mark keeps that start from protecting.
-    let marked = leave_mark();
-    let stopped = match find_service() {
-        Ok(Some(service)) => switch_off(&service),
-        Ok(None) => Ok(HowStopped::Asked),
-        Err(error) => Err(error),
-    };
-    match &stopped {
-        // A start that was still going on has removed the mark, and the
-        // process that was ended counts as a crash.
-        Ok(_) if marked => {
-            leave_mark();
+    let service = find_service();
+    let mut tries = 1;
+    let (stopped, removed) = loop {
+        let mut stopped = match &service {
+            Ok(Some(service)) => switch_off_for_good(service),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error.clone()),
         }
-        Ok(_) => {}
-        Err(error) => println!("{error}"),
-    }
-    if stopped == Ok(HowStopped::Ended) {
-        wait_for_session_filters();
-    }
+        .inspect_err(|error| println!("{error}"))
+        .is_ok();
+        // The session filters of the service go away only with its session.
+        // Remove the others even if it could not be stopped: that opens the
+        // network at least until the service notices.
+        let removed = remove_all().map_err(explain);
+        if let Ok(report) = &removed {
+            print_removal(report);
+        }
 
-    // The session filters of the service go away only with its session.
-    // Remove the others even if it could not be stopped: that opens the
-    // network at least until the service notices.
-    let report = remove_all().map_err(explain)?;
-    print_removal(&report);
-    if stopped.is_err() {
-        // The service goes on protecting, so a later crash is one like any
-        // other.
-        let _ = panic_mark::clear();
+        // After a crash Windows may have started the service in the moment
+        // between the look at its state and the mark.
+        let is_back = match &service {
+            Ok(Some(service)) => stopped && !stays_stopped(service),
+            _ => false,
+        };
+        if is_back && tries < PANIC_TRIES {
+            tries += 1;
+            continue;
+        }
+        if is_back {
+            println!("the service starts again and again");
+            stopped = false;
+        }
+        if !stopped {
+            // The service goes on protecting, so a later crash is one like
+            // any other.
+            let _ = panic_mark::clear();
+        }
+        break (stopped, removed);
+    };
+
+    let explained = |error: String| match &service {
+        Ok(Some(_)) if stopped => format!(
+            "{error}\nThe service is stopped, and what is left may still block the internet. \
+             Run `stopinet panic` again. If that does not help, `Start-Service {SERVICE_NAME}` \
+             brings back the internet through the tunnel."
+        ),
+        _ => error,
+    };
+    let report = removed.map_err(explained)?;
+    if !stopped {
         return Err(format!(
             "{}\nIf it runs, it puts the filters back within a minute. To switch it off, run \
              `Set-Service {SERVICE_NAME} -StartupType Disabled`, restart Windows and run \
@@ -490,7 +514,7 @@ pub fn panic() -> Result<(), String> {
         ));
     }
     if !report.is_complete() {
-        return Err(failures("some objects are left", &report));
+        return Err(explained(failures("some objects are left", &report)));
     }
     println!(
         "Protection is off. It returns when the service starts again: after a restart \
@@ -500,20 +524,37 @@ pub fn panic() -> Result<(), String> {
     Ok(())
 }
 
-/// Tells the service to stay off if Windows restarts it after a crash. If
-/// that fails, `panic` still works, apart from a crash moments ago.
-fn leave_mark() -> bool {
-    match panic_mark::leave() {
-        Ok(()) => true,
-        Err(error) => {
-            println!(
-                "cannot tell the service to stay off after a crash ({error}). If it crashed \
-                 just now, Windows starts it again within a minute, and protection returns: \
-                 then run this again"
-            );
-            false
-        }
+/// Stops the service and keeps Windows from starting it again after a crash.
+fn switch_off_for_good(service: &Service) -> Result<(), String> {
+    let ended = switch_off(service)?;
+    // Only now, so that a service that goes on running does not find a mark
+    // after a crash. And at once: Windows starts it again in seconds if it
+    // has just crashed or if its process was ended.
+    leave_mark();
+    if ended {
+        wait_for_session_filters();
     }
+    Ok(())
+}
+
+/// Tells a service that has been stopped to stay off if Windows restarts it
+/// after a crash. If that fails, `panic` still works, apart from a crash
+/// moments ago.
+fn leave_mark() {
+    if let Err(error) = panic_mark::leave() {
+        println!(
+            "cannot tell the service to stay off after a crash ({error}). If it crashed just \
+             now, Windows starts it again within a minute, and protection returns: then run \
+             this again"
+        );
+    }
+}
+
+/// Whether the service is still stopped. One that is starting may be a
+/// restart that finds the mark and ends.
+fn stays_stopped(service: &Service) -> bool {
+    wait_for(service, |s| s != ServiceState::StartPending)
+        .is_ok_and(|state| state == ServiceState::Stopped)
 }
 
 pub fn status(options: &Options) -> Result<(), String> {
@@ -668,33 +709,24 @@ fn open_service(
     }
 }
 
-/// How [`switch_off`] did it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HowStopped {
-    /// The service stopped when asked, or was not running.
-    Asked,
-    /// Its process had to be ended. Windows takes that for a crash and
-    /// starts the service again after a few seconds.
-    Ended,
-}
-
-/// Stops the service. If it does not stop, ends its process.
-fn switch_off(service: &Service) -> Result<HowStopped, String> {
+/// Stops the service. If it does not stop, ends its process and returns
+/// `true`: Windows takes that for a crash, and the session filters go away
+/// a moment later.
+fn switch_off(service: &Service) -> Result<bool, String> {
     let Err(error) = stop(service) else {
-        return Ok(HowStopped::Asked);
+        return Ok(false);
     };
     println!("{error}");
     let ended = end_process(service, SERVICE_EXE, PROCESS_TIMEOUT)
         .map_err(|e| format!("cannot end the process of the service: {e}"))?;
-    match wait_for(service, |s| s == ServiceState::Stopped)? {
-        ServiceState::Stopped if ended => {
-            println!("the process of the service was ended");
-            Ok(HowStopped::Ended)
-        }
-        // It has ended on its own after all.
-        ServiceState::Stopped => Ok(HowStopped::Asked),
-        state => Err(format!("the service still runs (state {state:?})")),
+    let state = wait_for(service, |s| s == ServiceState::Stopped)?;
+    if state != ServiceState::Stopped {
+        return Err(format!("the service still runs (state {state:?})"));
     }
+    if ended {
+        println!("the process of the service was ended");
+    }
+    Ok(ended)
 }
 
 /// Windows drops the filters of a session shortly after its process has gone.
