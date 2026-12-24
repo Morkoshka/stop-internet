@@ -1,0 +1,71 @@
+# Installs the service on machines of GitHub that are thrown away afterwards,
+# and closes and opens their network. See tools/system-test.ps1.
+name: System tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [system-tests]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Build release
+        run: cargo build --workspace --release --locked
+
+      - name: Keep the programs for the tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: programs
+          path: target/release/stopinet*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [session-only, persistent, crash, update, recovery]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: programs
+          path: programs
+
+      - name: Refuse to run elsewhere
+        shell: powershell
+        run: |
+          foreach ($name in 'GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT') {
+              $value = [Environment]::GetEnvironmentVariable($name)
+              [Environment]::SetEnvironmentVariable($name, 'elsewhere')
+              powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\system-test.ps1 -Part recovery -Programs programs
+              if ($LASTEXITCODE -ne 2) { throw "$name does not matter: exit code $LASTEXITCODE" }
+              [Environment]::SetEnvironmentVariable($name, $value)
+          }
+          exit 0
+
+      - name: Test
+        timeout-minutes: 12
+        shell: powershell
+        run: .\tools\system-test.ps1 -Part ${{ matrix.part }} -Programs programs
+
+      - name: Open the network and look for leftovers
+        if: always()
+        timeout-minutes: 5
+        shell: powershell
+        run: .\tools\system-test.ps1 -Cleanup -Programs programs
