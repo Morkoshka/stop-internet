@@ -10,10 +10,11 @@
 //!    changes. "Normal internet" ends when its time is up, when the machine
 //!    goes to sleep or wakes up and when a user logs on.
 //! 5. On stop, close the dynamic session and then the pipe. The baseline
-//!    keeps blocking.
+//!    keeps blocking (unless session-only).
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use stopinet_core::config::Config;
@@ -114,7 +115,8 @@ pub fn run(
         keeper,
     };
     service.round(Vec::new(), observe_tunnel(&config.tunnel), log)?;
-    let pipe = serve_pipe(sender, log);
+    let inbox = Inbox::new(sender);
+    let pipe = serve_pipe(inbox.clone(), log);
     running();
     log.write("running");
 
@@ -129,7 +131,7 @@ pub fn run(
         }
     };
 
-    shut_down(service, events, pipe);
+    shut_down(service, &inbox, events, pipe);
     drop(watch);
     result?;
     log.write(if options.session_only {
@@ -207,13 +209,40 @@ impl<S: System> Service<'_, S> {
 }
 
 /// Ends the service, also after an error. The session goes first and with it
-/// the rules of "normal internet", because closing the pipe can take as long
-/// as [`ANSWER_TIMEOUT`]. Then requests still queued are dropped, so that
-/// their clients hear at once that the service is unavailable.
-fn shut_down<S, P>(service: S, events: &Receiver<Event>, pipe: P) {
+/// the rules of "normal internet". Then nobody carries out requests any
+/// more, so they are dropped, those that come later too, and no client waits
+/// in vain. The pipe finishes with its client before it closes: one that
+/// waits would hold up the restart after an error for [`ANSWER_TIMEOUT`], and
+/// until the restart a session-only service leaves the network open.
+fn shut_down<S, P>(service: S, inbox: &Inbox, events: &Receiver<Event>, pipe: P) {
     drop(service);
-    for _ in events.try_iter() {}
+    inbox.close(events);
     drop(pipe);
+}
+
+/// The way of the requests from the named pipe to the main loop. It is
+/// closed when the main loop has ended.
+#[derive(Debug, Clone)]
+struct Inbox(Arc<Mutex<Option<Sender<Event>>>>);
+
+impl Inbox {
+    fn new(sender: Sender<Event>) -> Self {
+        Self(Arc::new(Mutex::new(Some(sender))))
+    }
+
+    /// Returns `false` if nobody is left to take the event.
+    fn send(&self, event: Event) -> bool {
+        let sender = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sender.as_ref().is_some_and(|s| s.send(event).is_ok())
+    }
+
+    /// Drops what is in the queue and lets nothing in any more. Nothing can
+    /// come in between, because the lock is held for both.
+    fn close(&self, events: &Receiver<Event>) {
+        let mut sender = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *sender = None;
+        for _ in events.try_iter() {}
+    }
 }
 
 /// Tells the main loop that the machine is about to sleep and waits until the
@@ -226,10 +255,10 @@ pub fn before_sleep(sender: &Sender<Event>, wait: Duration) -> bool {
 
 /// Starts the named pipe. Without it the service still protects, so a
 /// failure is only logged.
-fn serve_pipe(sender: Sender<Event>, log: &mut Log) -> Option<PipeServer> {
+fn serve_pipe(inbox: Inbox, log: &mut Log) -> Option<PipeServer> {
     let handler = move |line: &str, caller: Caller| {
         let response = match Request::parse(line) {
-            Ok(request) => forward(&sender, request, caller),
+            Ok(request) => forward(&inbox, request, caller),
             Err(_) => Response::Refused(Refusal::BadRequest),
         };
         response.to_string()
@@ -247,14 +276,14 @@ fn serve_pipe(sender: Sender<Event>, log: &mut Log) -> Option<PipeServer> {
 }
 
 /// Hands a request to the main loop and waits for the answer.
-fn forward(sender: &Sender<Event>, request: Request, caller: Caller) -> Response {
+fn forward(inbox: &Inbox, request: Request, caller: Caller) -> Response {
     let (reply, answer) = mpsc::channel();
     let command = Command {
         request,
         caller,
         reply,
     };
-    if sender.send(Event::Request(command)).is_err() {
+    if !inbox.send(Event::Request(command)) {
         return Response::Refused(Refusal::Unavailable);
     }
     answer
@@ -461,6 +490,7 @@ mod tests {
         let order = RefCell::new(Vec::new());
         shut_down(
             Part("rules", &order, &answer),
+            &Inbox::new(sender),
             &events,
             Part("pipe", &order, &answer),
         );
@@ -468,6 +498,27 @@ mod tests {
             order.into_inner(),
             [("rules".to_owned(), true), ("pipe".to_owned(), false)]
         );
+    }
+
+    #[test]
+    fn a_client_that_comes_too_late_does_not_hold_up_the_end() {
+        /// A pipe that gets one more request while it closes.
+        struct Pipe<'a>(&'a Inbox, &'a RefCell<Option<Response>>);
+        impl Drop for Pipe<'_> {
+            fn drop(&mut self) {
+                *self.1.borrow_mut() = Some(forward(self.0, Request::Status, USER));
+            }
+        }
+        // The control handler of the service still has a sender.
+        let (sender, events) = mpsc::channel();
+        let inbox = Inbox::new(sender.clone());
+        let answer = RefCell::new(None);
+        let started = Instant::now();
+        shut_down((), &inbox, &events, Pipe(&inbox, &answer));
+        assert!(started.elapsed() < ANSWER_TIMEOUT);
+        let refused = Response::Refused(Refusal::Unavailable);
+        assert_eq!(answer.into_inner(), Some(refused));
+        drop(sender);
     }
 
     #[test]
@@ -550,7 +601,7 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(
-            forward(&sender, Request::Status, USER),
+            forward(&Inbox::new(sender), Request::Status, USER),
             Response::Refused(Refusal::BadRequest)
         );
         main_loop.join().unwrap();
@@ -561,7 +612,7 @@ mod tests {
         let (sender, events) = mpsc::channel();
         drop(events);
         assert_eq!(
-            forward(&sender, Request::Status, USER),
+            forward(&Inbox::new(sender), Request::Status, USER),
             Response::Refused(Refusal::Unavailable)
         );
 
@@ -569,7 +620,7 @@ mod tests {
         let (sender, events) = mpsc::channel();
         let dropper = thread::spawn(move || drop(events.recv()));
         assert_eq!(
-            forward(&sender, Request::Status, USER),
+            forward(&Inbox::new(sender), Request::Status, USER),
             Response::Refused(Refusal::Unavailable)
         );
         dropper.join().unwrap();
