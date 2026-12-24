@@ -533,17 +533,18 @@ Limits:
   service, and ends with an error that names the file if there is a link in
   the folder, or if a program still holds something open that belonged to
   another account. After such an error the earlier owners are put back, so
-  that the next try finds the same. Once the new configuration is written next
-  to the installed one, it checks the folder again. If the configuration that
-  is kept could be changed by an ordinary program until then, `install` prints
-  a warning with its path. One gap is left: Windows does not show that a
-  program has opened the folder only to change its permissions, and such a
-  program keeps this right until it ends. So if anything belonged to another
-  account, `install` also asks to restart Windows and to install the
-  configuration again from a file of your own. Setup shows these warnings only
-  in its log, unless `install` fails. If the folder is missing when the
-  service starts, the service creates it with the same permissions from the
-  first moment, or goes on without a log.
+  that the next try finds the same. If only a later step fails, the warnings
+  below have been printed and do not come again. Once the new configuration is
+  written next to the installed one, it checks the folder again. If the
+  configuration that is kept could be changed by an ordinary program until
+  then, `install` prints a warning with its path. One gap is left: Windows
+  does not show that a program has opened the folder only to change its
+  permissions, and such a program keeps this right until it ends. So if
+  anything belonged to another account, `install` also asks to restart Windows
+  and to install the configuration again from a file of your own. Setup shows
+  these warnings only in its log, unless `install` fails. If the folder is
+  missing when the service starts, the service creates it with the same
+  permissions from the first moment, or goes on without a log.
 - The service log, `%ProgramData%\stop-internet\service.log`, records events
   (start, stop, mode changes, tunnel up and down, errors), never remote
   addresses. Over 1 MiB it starts over and keeps one previous file.
@@ -576,22 +577,22 @@ install` and `stopinet uninstall`.
 - **A failed update.** `install` first writes the new programs and the new
   configuration next to the installed ones (`*.install-new`) with copies of
   the installed ones (`*.install-old`), while the service still runs. After
-  the service has stopped it only renames, so every file is the old one or
-  the new one at any moment, also after a power cut. If a step fails, the
-  start of the new version included, `install` stops the new version, puts
-  the programs, the configuration and the registration of the service back
-  and starts the earlier version and the icon. A service that was off, for
-  example after `stopinet panic`, stays off, and the filters of the new
-  version are removed again if there were none before. There is one
-  exception: if the switch to session-only mode has already removed the
-  baseline of a stopped service, the service is started, because only it can
-  bring the baseline back. From before the stop until the service runs, or
-  until the earlier version is back, Windows does not restart the service
-  after a crash: the restart would come seconds later and could switch on a
-  protection that was off. The error says what failed and whether the
-  earlier version is back. If something could not be put back, it names
-  `stopinet panic` for a blocked network and `stopinet status` for an open
-  one.
+  the service has stopped it only renames, so every file is the old one or the
+  new one at any moment, also after a power cut. If a step fails, the start of
+  the new version included, `install` stops the new version, puts the
+  programs, the configuration and the registration of the service back and
+  starts the earlier version and the icon. A service that was off, for example
+  after `stopinet panic`, stays off, and the filters of the new version are
+  removed again if there were none before. There is one exception: if the
+  switch to session-only mode has already removed the baseline of a stopped
+  service, the service is started, because only it can bring the baseline
+  back. From before the stop until the new service runs, or until just before
+  the earlier one is started again, Windows does not restart the service after
+  a crash: the restart would come seconds later and could switch on a
+  protection that was off. If the earlier version does not start at once,
+  Windows tries again. The error says what failed and whether the earlier
+  version is back. If something could not be put back, it names
+  `stopinet panic` for a blocked network and `stopinet status` for an open one.
 - **What a failed installation leaves.** A first installation leaves nothing
   except the log. If filters are left that block, the programs stay, because
   it takes them to remove the filters; likewise if the new service could not
