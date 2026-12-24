@@ -593,7 +593,8 @@ install` and `stopinet uninstall`.
 
 - Unit tests cover the configuration, the policy invariants, the filter
   plan (including "the persistent part is the same in every state"), the
-  tunnel observation, the event loop of the service, the mode selection
+  tunnel observation, the event loop of the service and what it does when
+  a WFP call fails or filters disappear, the mode selection
   with its timer and resets, the pipe protocol, a round trip over a real
   named pipe, the icons and menu of the tray, and how it reads the system
   proxy and picks the mode from it. They run in CI.
