@@ -21,10 +21,15 @@ English · [Русский](README.ru.md)
 </div>
 
 > [!NOTE]
-> Version 0.1.1. Every part has passed the manual tests on a real machine,
-> with Happ 4.3 on Windows 11, leak tests with traffic captures included.
-> The installer is not signed; [Getting started](#getting-started) shows
-> how to check it.
+> Version 0.2.0. Every part of 0.1.1 passed the manual tests on a real
+> machine, with Happ 4.3 on Windows 11, leak tests with traffic captures
+> included. The code of 0.2.0 has passed
+> [system tests](tools/system-test.ps1) on machines of GitHub (Windows
+> Server 2025): blocking, crashes, updates and the emergency switch-off.
+> They do not cover the installer, a VPN client, a reboot, sleep and the
+> look of the tray icon. A check on a real machine comes before the release
+> is published. The installer is not signed;
+> [Getting started](#getting-started) shows how to check it.
 
 ## Why
 

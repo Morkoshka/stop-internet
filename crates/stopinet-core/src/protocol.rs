@@ -11,7 +11,7 @@
 //! | `mode normal <minutes>` | "normal internet", `0` without a time limit; needs an elevated administrator |
 //!
 //! The answer is the state after the request,
-//! `ok mode=normal tunnel=up left=840 durations=15,60,0 skipped=0 version=0.1.1`,
+//! `ok mode=normal tunnel=up left=840 durations=15,60,0 skipped=0 version=0.2.0`,
 //! or a refusal, `refused not-elevated`, `refused bad-request` or
 //! `refused unavailable`. `left` is in seconds, `reset` without a time limit
 //! and `-` in the protected modes; `durations` are the choices offered for
