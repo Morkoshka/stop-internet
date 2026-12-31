@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 208" width="760" height="208" font-family="'Segoe UI',-apple-system,BlinkMacSystemFont,'Noto Sans',Helvetica,Arial,sans-serif">
+<title>When traffic leaves past the VPN</title>
+<style>text{font-size:14px;fill:#f0f6fc}.b{font-size:15.5px;font-weight:600}.d{font-size:13.5px;fill:#9198a1}.w{font-size:15.5px;font-weight:600;fill:#fff}.k{font-size:15.5px;font-weight:600;fill:#0d1117}</style>
+<pattern id="p" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="14" height="14" fill="#d29922"/><rect width="5" height="14" fill="#bb8009"/></pattern>
+<text class="d" x="176" y="16">Windows starts</text>
+<text class="d" x="286" y="16">VPN connects</text>
+<text class="d" x="446" y="16">reconnects</text>
+<text class="d" x="650" y="16">crashes</text>
+<path d="M284 26V206M444 26V206M530 26V206M648 26V206" stroke="#3d444d" stroke-dasharray="2 4"/>
+<text class="b" x="1" y="59">Without a kill switch</text>
+<rect x="176" y="33" width="106" height="42" rx="7" fill="url(#p)"/><text class="k" x="229" y="59.5" text-anchor="middle">leak</text>
+<rect x="286" y="33" width="156" height="42" rx="7" fill="#238636"/><text class="w" x="364" y="59.5" text-anchor="middle">VPN</text>
+<rect x="446" y="33" width="82" height="42" rx="7" fill="url(#p)"/><text class="k" x="487" y="59.5" text-anchor="middle">leak</text>
+<rect x="532" y="33" width="114" height="42" rx="7" fill="#238636"/><text class="w" x="589" y="59.5" text-anchor="middle">VPN</text>
+<rect x="650" y="33" width="110" height="42" rx="7" fill="url(#p)"/><text class="k" x="705" y="59.5" text-anchor="middle">leak</text>
+<text class="d" x="1" y="103.5">browser, chat, music</text>
+<path d="M454 99H757" stroke="#d29922" stroke-width="6" stroke-linecap="round"/><circle cx="454" cy="99" r="7.5" fill="#0d1117" stroke="#d29922" stroke-width="4"/>
+<text class="d" x="1" y="129.5">Windows push service</text>
+<path d="M184 125H757" stroke="#d29922" stroke-width="6" stroke-linecap="round"/><circle cx="184" cy="125" r="7.5" fill="#0d1117" stroke="#d29922" stroke-width="4"/>
+<text class="b" x="1" y="182">With stop-internet</text>
+<rect x="176" y="156" width="106" height="42" rx="7" fill="#da3633"/><text class="w" x="229" y="182.5" text-anchor="middle">blocked</text>
+<rect x="286" y="156" width="156" height="42" rx="7" fill="#238636"/><text class="w" x="364" y="182.5" text-anchor="middle">VPN</text>
+<rect x="446" y="156" width="82" height="42" rx="7" fill="#da3633"/><text class="w" x="487" y="182.5" text-anchor="middle">blocked</text>
+<rect x="532" y="156" width="114" height="42" rx="7" fill="#238636"/><text class="w" x="589" y="182.5" text-anchor="middle">VPN</text>
+<rect x="650" y="156" width="110" height="42" rx="7" fill="#da3633"/><text class="w" x="705" y="182.5" text-anchor="middle">blocked</text>
+</svg>

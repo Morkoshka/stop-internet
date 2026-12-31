@@ -14,7 +14,7 @@ VPN-клиент или сам stop-internet, трафик остаётся за
 | [Manual tests](Manual-tests): testing on a real machine, leak tests included | [Ручные тесты](Ручные-тесты): проверка на реальной машине, в том числе на утечки |
 | [Recovery](Recovery): what to do when the internet does not work | [Восстановление](Восстановление): что делать, если не работает интернет |
 
-Code, build instructions and the roadmap are in the
+Code, installation and build instructions are in the
 [repository](https://github.com/Morkoshka/stop-internet):
 [README](https://github.com/Morkoshka/stop-internet/blob/main/README.md) ·
 [README на русском](https://github.com/Morkoshka/stop-internet/blob/main/README.ru.md).

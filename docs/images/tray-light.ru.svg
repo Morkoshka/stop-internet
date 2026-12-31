@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 292" width="800" height="292" font-family="'Segoe UI',-apple-system,BlinkMacSystemFont,'Noto Sans',Helvetica,Arial,sans-serif">
+<title>Меню и состояния значка в трее</title>
+<style>text{font-size:15px;fill:#1a1a1a}.d{fill:#6e6e6e}.b{font-size:16px;font-weight:600;fill:#1f2328}.s{font-size:14px;fill:#59636e}.m{fill:#f9f9f9;stroke:#cfcfcf}</style>
+<clipPath id="s"><path d="M25 7H75A12 12 0 0 1 87 19V50C87 65.33 69.37 80.67 50 96C30.63 80.67 13 65.33 13 50V19A12 12 0 0 1 25 7Z"/></clipPath>
+<rect class="m" x="1" y="1" width="252" height="290" rx="8"/>
+<text class="d" x="40" y="28.2">Только туннель</text>
+<text class="d" x="40" y="60.2">интернет через VPN</text>
+<path d="M12 76.5H242" stroke="#dedede"/>
+<path d="M15 98l4.5 4.5l9 -9.5" fill="none" stroke="#1a1a1a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text class="t" x="40" y="103.2">Автоматически</text>
+<circle cx="21.5" cy="130" r="3.6" fill="#1a1a1a"/>
+<text class="t" x="40" y="135.2">Только туннель</text>
+<text class="t" x="40" y="167.2">Прокси</text>
+<rect x="5" y="179" width="244" height="30" rx="4" fill="#ececec"/>
+<path d="M232 189l5 5l-5 5" fill="none" stroke="#1a1a1a" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text class="t" x="40" y="199.2">Обычный интернет</text>
+<path d="M12 215.5H242" stroke="#dedede"/>
+<text class="t" x="40" y="242.2">Журнал службы</text>
+<text class="t" x="40" y="274.2">Закрыть значок</text>
+<rect class="m" x="249" y="172" width="236" height="108" rx="8"/>
+<text class="t" x="287" y="199.2">На 15 минут</text>
+<text class="t" x="287" y="231.2">На 1 час</text>
+<text class="t" x="287" y="263.2">До перезагрузки или сна</text>
+<g transform="translate(505 17) scale(0.64)"><path d="M25 7H75A12 12 0 0 1 87 19V50C87 65.33 69.37 80.67 50 96C30.63 80.67 13 65.33 13 50V19A12 12 0 0 1 25 7Z" fill="#2ea043" stroke="#1e682c" stroke-width="12.5" clip-path="url(#s)"/><path d="M31 46L45 60M45 60L69 33" fill="none" stroke="#fff" stroke-width="13.6" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="b" x="576" y="46">Только туннель</text>
+<text class="s" x="576" y="67">интернет через VPN</text>
+<g transform="translate(505 113) scale(0.64)"><path d="M25 7H75A12 12 0 0 1 87 19V50C87 65.33 69.37 80.67 50 96C30.63 80.67 13 65.33 13 50V19A12 12 0 0 1 25 7Z" fill="#d1242f" stroke="#88171f" stroke-width="12.5" clip-path="url(#s)"/><path d="M36 30L64 58M64 30L36 58" fill="none" stroke="#fff" stroke-width="13.6" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="b" x="576" y="142">Только туннель</text>
+<text class="s" x="576" y="163">туннеля нет, интернет закрыт</text>
+<g transform="translate(505 209) scale(0.64)"><path d="M25 7H75A12 12 0 0 1 87 19V50C87 65.33 69.37 80.67 50 96C30.63 80.67 13 65.33 13 50V19A12 12 0 0 1 25 7Z" fill="#8c959f" stroke="#5b6167" stroke-width="12.5" clip-path="url(#s)"/><path d="M33 44L67 44" fill="none" stroke="#fff" stroke-width="13.6" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="b" x="576" y="238">Защита выключена</text>
+<text class="s" x="576" y="259">ещё 14 мин</text>
+</svg>
